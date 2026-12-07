@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 type Health string
 
@@ -256,6 +259,40 @@ type Operation struct {
 	Attempts    int               `json:"attempts"`
 	ExecutionID string            `json:"executionId,omitempty"`
 	StepIndex   int               `json:"stepIndex,omitempty"`
+	// BatchID marks an operation carried out as one target of a batch. Such
+	// an operation starts "queued", which agents do not claim, and the batch
+	// releases it when its wave comes.
+	BatchID string `json:"batchId,omitempty"`
+}
+
+// OperationBatch is one operation asked for once, approved once, and carried
+// out host by host with at most BatchSize in flight. It stops releasing
+// hosts once more than MaxFailures have failed.
+type OperationBatch struct {
+	ID          string            `json:"id"`
+	Type        string            `json:"type"`
+	Parameters  map[string]string `json:"parameters,omitempty"`
+	Reason      string            `json:"reason"`
+	TargetIDs   []string          `json:"targetIds"`
+	BatchSize   int               `json:"batchSize"`
+	MaxFailures int               `json:"maxFailures"`
+	// awaiting_approval, running, succeeded, partial, halted, aborted
+	Status      string        `json:"status"`
+	RequestedBy string        `json:"requestedBy"`
+	ApprovedBy  string        `json:"approvedBy,omitempty"`
+	Targets     []BatchTarget `json:"targets"`
+	CreatedAt   time.Time     `json:"createdAt"`
+	UpdatedAt   time.Time     `json:"updatedAt"`
+	FinishedAt  *time.Time    `json:"finishedAt,omitempty"`
+}
+
+// BatchTarget is a batch's own record of one host, kept on the batch so its
+// progress outlives the pruning of finished operations.
+type BatchTarget struct {
+	ResourceID  string `json:"resourceId"`
+	OperationID string `json:"operationId"`
+	Status      string `json:"status"`
+	Error       string `json:"error,omitempty"`
 }
 
 type AlertRule struct {
@@ -279,10 +316,14 @@ type AlertSilence struct {
 	Name      string            `json:"name"`
 	ScopePath string            `json:"scopePath,omitempty"`
 	Selector  map[string]string `json:"selector,omitempty"`
-	StartsAt  time.Time         `json:"startsAt"`
-	EndsAt    time.Time         `json:"endsAt"`
-	CreatedBy string            `json:"createdBy"`
-	CreatedAt time.Time         `json:"createdAt"`
+	// ResourceIDs narrows the silence to these resources, on top of the scope
+	// and selector: planned work is usually on one host and what it runs, not
+	// on everything that shares its tags. Empty means no narrowing.
+	ResourceIDs []string  `json:"resourceIds,omitempty"`
+	StartsAt    time.Time `json:"startsAt"`
+	EndsAt      time.Time `json:"endsAt"`
+	CreatedBy   string    `json:"createdBy"`
+	CreatedAt   time.Time `json:"createdAt"`
 }
 
 type AlertInhibition struct {
@@ -494,4 +535,15 @@ type Team struct {
 	MemberIDs   []string  `json:"memberIds"`
 	CreatedAt   time.Time `json:"createdAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// Covers reports whether the silence reaches a resource the scope and selector
+// already admit. The caller has checked those; this adds the named list.
+func (s AlertSilence) Covers(resourceID string) bool {
+	return len(s.ResourceIDs) == 0 || slices.Contains(s.ResourceIDs, resourceID)
+}
+
+// ActiveAt reports whether the silence window contains the moment.
+func (s AlertSilence) ActiveAt(now time.Time) bool {
+	return !now.Before(s.StartsAt) && now.Before(s.EndsAt)
 }

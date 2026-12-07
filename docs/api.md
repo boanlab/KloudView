@@ -47,9 +47,10 @@ Scope and Role binding management APIs also evaluate the actual scope paths spec
 | Hierarchy | `/api/v1/groups`, `/memberships`, `/relations` | Group and relationship management |
 | Metrics | `/api/v1/agents/{id}/metrics`, `/metrics/summary`, `/metrics/timeseries`, `/resources/{id}/metrics` | Agent ingestion, latest aggregates, bucketed time series, per-resource history |
 | Capacity | `GET /api/v1/utilization` | Headroom, idle and saturated nodes, rightsizing, and forecast |
+| Network | `GET /api/v1/network` | Where network load is: groups, hosts and their NICs, guests |
 | Alerting | `/api/v1/alerts`, `/alert-rules`, `/alert-silences`, `/alert-inhibitions`, `/incidents` | Alerts, silences, inhibitions, and Incident lifecycle |
 | Notifications | `/api/v1/notification-channels`, `/notification-routes`, `/notification-deliveries` | Webhook channels, routing, and delivery results |
-| Operations | `/api/v1/operations`, `/runbooks`, `/runbook-executions` | Agent operations and approved executions |
+| Operations | `/api/v1/operations`, `/operation-batches`, `/runbooks`, `/runbook-executions` | Agent operations, batches across many hosts, and approved executions |
 | Terminal | `/api/v1/terminal-sessions`, `/terminal-sessions/{id}/stream` | Request, independent approval, WebSocket PTY relay, termination |
 | Agent | `/api/v1/agents`, `/inventories` | Enrollment, heartbeat, inventory, and fleet management |
 | Access | `/api/v1/users`, `/teams`, `/roles`, `/scopes`, `/role-bindings`, `/access/evaluate` | Accounts, RBAC, hierarchical scopes, and decision lookup |
@@ -87,7 +88,23 @@ Group health includes direct members, the members of all descendant groups, and 
 
 `GET /api/v1/metrics/timeseries?minutes=60&bucketSeconds=60` returns the average CPU, Memory, and Disk per bucket for the specified interval. The network summary provides the counter delta of the last two samples as bytes/sec.
 
+`GET /api/v1/network` breaks network load down by level, over the resources the caller can read. Every rate is in bytes/s, and every list is sorted busiest first.
+
+- `groups[]`: each group's `rx`/`tx`, summed over its hosts.
+- `nodes[]`: each node or hypervisor:
+  - `rx`/`tx`: what crossed its uplinks.
+  - `uplinks[]`: its per-NIC rates, from the `net_rx_<nic>`/`net_tx_<nic>` readings.
+  - `guests` and `guestCount`: the VMs and containers it `hosts` or `runs`.
+  - `hostOwn`: uplink traffic no guest accounts for.
+  - `local`: guest traffic beyond the uplinks, which is a lower bound on traffic between guests on that host.
+- `topGuests[]`: the 20 busiest guests in the fleet.
+- With `nodeId`, the response also lists every guest of that node in `guests[]`.
+
+A node's `networkRx` and `networkTx` are cumulative bytes on its physical NICs only, the interfaces sysfs does not list under `/sys/devices/virtual/net`. Bridges, bonds, VLANs, taps and veths are left out, because traffic crossing them is counted again on the NIC it leaves by. An agent that sees no physical NIC reports every non-loopback interface instead. The agent also sends each physical NIC's current rate in bytes/s as the named readings `net_rx_<nic>` and `net_tx_<nic>`, for up to 8 NICs. The NIC name is lowercased, and anything other than a letter or digit becomes `_`.
+
 `GET /api/v1/resources/{id}/metrics` returns the live in-memory series. Adding `from` and `to` (RFC3339, up to a 400-day window) reads the retained history instead, raw inside the raw-retention window and one-minute peaks beyond it; the response's `source` is `memory` or `history`.
+
+`POST /api/v1/resources/bulk` changes tags and static group membership on up to 1000 resources: `{"resourceIds": [...], "setTags": {"k": "v"}, "removeTags": ["k"], "addToGroupId": "grp-..."}`. Only tags are patched -- name, type, health, and attributes are left as the server holds them. Each resource is authorized on its own (`resources:update` for tags, `groups:update` on the group and the resource for membership), and one refused or missing resource does not stop the rest: the response lists `updated` IDs and `failed` `{id, error}`. At most 32 tag changes; keys and values are non-blank and at most 128 characters; a key cannot be both set and removed; dynamic groups are refused with 409.
 
 `GET /api/v1/resources` hides terminated resources. `lifecycle=terminated` returns only records of VMs, containers, and processes that stopped being reported, `lifecycle=all` returns both, and `at=<RFC3339>` returns what existed at that moment.
 
@@ -119,6 +136,8 @@ offset derived from its own id, rather than fetching it in the same second. The 
 counts from when the build was published, so a canary already on the version before it
 became the target does not hand the fleet a window that has expired.
 
+`POST /api/v1/operation-batches` runs one operation on up to 500 agent-managed nodes: `{"type", "parameters", "reason", "targetIds", "batchSize", "maxFailures"}`. Each target becomes a child operation in the `queued` state, which agents do not claim; the server releases at most `batchSize` (1-100) at a time as earlier ones finish, and once more than `maxFailures` have failed it cancels the rest (`canceled`) and the batch is `halted`. A type that needs approval leaves the batch `awaiting_approval` until `POST /operation-batches/{id}/approve`, which approves every child under the same separation-of-duties rule as a single operation. `POST /operation-batches/{id}/abort` cancels what has not started; hosts already working finish. A batch ends `succeeded`, `partial` (failures within tolerance), `halted`, or `aborted`, and records each target's `status` and `error` itself, so its progress outlives operation history pruning. Creating needs `operations:create` on every target and approving needs `operations:approve` on every target. A batch is listed to anyone who can read one of its targets, but `targetIds` and `targets` hold only the targets the caller can read; `progress` (`total`, `queued`, `inFlight`, `succeeded`, `failed`, `canceled`) counts the whole batch without naming hosts. The newest 100 finished batches are kept; batches still running or awaiting approval are never dropped.
+
 `GET /api/v1/agents/rollout` reports whether the fleet is released and why, how many
 agents are on the target, and names any whose turn has passed and are still not running
 it. Released means the build was offered: an agent installs one only where self-update
@@ -139,11 +158,17 @@ CPU and memory percentages become metric samples on the container's own resource
 containers carry a trend and can be alerted on like a node; byte counters and process
 count are stored as resource attributes rather than being passed off as percentages.
 
+Every resource's network is stored as cumulative byte counters (`networkRx`, `networkTx`), and a rate is read from two consecutive samples:
+
+- **Containers** send `networkRxBytes` / `networkTxBytes`, read from the container's own network namespace. A container on the host network sends none, because its traffic is the host's. "Host network" means the same network namespace as the agent, so the agent has to run in the host's namespace, as its systemd unit does. An agent inside a container of its own would count host-network containers separately.
+- **VMs** report rates. The server turns them into counters by adding rate × elapsed time to the previous sample, so the rate read back equals the rate that was sent. A rate that is not a number or is negative counts as 0. A rate above 10¹² B/s (about 8 Tbit/s) is held at that value, and the counter saturates instead of wrapping.
+- **Fleet totals** (`/metrics/summary` with no resource, and `/metrics/timeseries`) sum nodes and hypervisors only. A guest's traffic leaves through its host's NIC and is already in the host's number. A guest requested by ID reports its own traffic.
+
 Alert rule metrics support `cpu`, `memory`, `disk`, `network_rx_rate`, and `network_tx_rate`. The network rate threshold unit is bytes/sec.
 
 Rule duration is allowed from 0 up to 30 days, and an alert is created only after the condition holds continuously for that duration. CPU, Memory, and Disk thresholds must be 0–100, the Network threshold must be 0 or greater, and severity is `warning` or `critical`. When a rule is modified, disabled, or deleted, existing active alerts are resolved and the evaluation duration is reset. When a user resolves or deletes an alert, the tracking state is also reset so that later conditions are re-evaluated with a fresh duration.
 
-`/api/v1/alert-silences` suppresses alerts based on a time window of up to 30 days, a hierarchical scope, and a tag selector. When an active window is created, existing matching alerts transition to `silenced`, and new matching alerts are not created within the window.
+`/api/v1/alert-silences` suppresses alerts based on a time window of up to 30 days, a hierarchical scope, a tag selector, and optionally `resourceIds` (up to 500 resources, each of which must exist and be in the caller's scope; empty means no narrowing). A resource covered by an active silence, or set to `maintenance` by hand, reports `health: maintenance`, ahead of alert-derived and stale health. When an active window is created, existing matching alerts transition to `silenced`, and new matching alerts are not created within the window.
 
 An Incident must include at least one resource or an existing alert. The resources of linked alerts are automatically merged into the Incident's `resourceIds`, and creation, modification, status changes, and timeline queries are validated against the actual scope of those targets. The supported states are `declared`, `investigating`, `mitigating`, `monitoring`, and `resolved`.
 

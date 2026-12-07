@@ -63,6 +63,11 @@ export const state = {
   liveUtilization: null,
   utilFilter: "all",
   utilQuery: "",
+  // Utilization > Network: the breakdown, the group it is narrowed to and
+  // the node opened in it.
+  liveNetwork: null,
+  netGroup: "",
+  netFocus: "",
   utilTab: "nodes",
   // Which number the workload ranking answers. A memory incident is not
   // served by a list sorted by CPU.
@@ -71,6 +76,8 @@ export const state = {
   // Alerts picked to become one incident, held by id so the choice survives
   // filtering, paging and the periodic refresh.
   alertsPicked: [],
+  resourcesPicked: [],
+  agentsPicked: [],
   incidentFilter: "all",
   opQuery: "",
   opStatus: "all",
@@ -106,6 +113,7 @@ export const state = {
   liveScopes: [],
   liveBindings: [],
   liveOperations: [],
+  liveBatches: [],
   liveAlertRules: [],
   liveAlertSilences: [],
   liveAlertInhibitions: [],

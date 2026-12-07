@@ -3,10 +3,18 @@ import test from "node:test";
 
 import {
   alertPickNoun,
+  batchProgress,
+  bulkOutcome,
+  chunked,
+  settleEach,
+  maintenanceWindows,
+  windowFrom,
   chartMarks,
   escapeHTML,
   failureCard,
   formatBytes,
+  networkShares,
+  uplinkRates,
   heatmapTier,
   incidentTitleFor,
   keyValues,
@@ -193,4 +201,78 @@ test("chart marks land where the samples they explain are drawn", () => {
   assert.deepEqual(chartMarks([{ at: first }], first, first), []);
   assert.deepEqual(chartMarks([{ at: first }], last, first), []);
   assert.deepEqual(chartMarks(undefined, first, last), []);
+});
+
+test("batchProgress counts each target state and the share that is done", () => {
+  const progress = batchProgress({
+    targets: [
+      { status: "succeeded" }, { status: "failed" }, { status: "running" },
+      { status: "pending" }, { status: "queued" }, { status: "canceled" },
+    ],
+  });
+  assert.deepEqual(progress, { queued: 1, inFlight: 2, succeeded: 1, failed: 1, canceled: 1, total: 6, percent: 50 });
+  assert.equal(batchProgress({}).percent, 0);
+  // The server's count covers hosts the caller cannot see; it wins over the
+  // targets listed.
+  const partial = batchProgress({
+    targets: [{ status: "succeeded" }],
+    progress: { total: 4, queued: 1, inFlight: 1, succeeded: 1, failed: 1, canceled: 0 },
+  });
+  assert.deepEqual(partial, { queued: 1, inFlight: 1, succeeded: 1, failed: 1, canceled: 0, total: 4, percent: 50 });
+});
+
+test("settleEach counts 404 as done and keeps other refusals", async () => {
+  const result = await settleEach(["a", "b", "c"], async (id) => {
+    if (id === "b") throw Object.assign(new Error("gone"), { status: 404 });
+    if (id === "c") throw Object.assign(new Error("denied"), { status: 403 });
+  }, 2);
+  assert.deepEqual(result.done.sort(), ["a", "b"]);
+  assert.equal(result.failed[0].id, "c");
+});
+
+test("chunked and bulkOutcome", () => {
+  assert.deepEqual(chunked([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.equal(bulkOutcome(3, []), "3 updated");
+  assert.equal(bulkOutcome(2, [{ id: "x", error: "resource scope is not assigned" }]), "2 updated, 1 failed: resource scope is not assigned");
+});
+
+test("maintenanceWindows lists only active windows that name the resource", () => {
+  const now = Date.parse("2026-11-11T12:00:00Z");
+  const silences = [
+    { id: "named", resourceIds: ["node-1"], startsAt: "2026-11-11T11:00:00Z", endsAt: "2026-11-11T13:00:00Z" },
+    { id: "other", resourceIds: ["node-2"], startsAt: "2026-11-11T11:00:00Z", endsAt: "2026-11-11T13:00:00Z" },
+    { id: "scope", scopePath: "/dc", startsAt: "2026-11-11T11:00:00Z", endsAt: "2026-11-11T13:00:00Z" },
+    { id: "later", resourceIds: ["node-1"], startsAt: "2026-11-11T14:00:00Z", endsAt: "2026-11-11T15:00:00Z" },
+    { id: "over", resourceIds: ["node-1"], startsAt: "2026-11-11T09:00:00Z", endsAt: "2026-11-11T10:00:00Z" },
+  ];
+  assert.deepEqual(maintenanceWindows(silences, "node-1", now).map((s) => s.id), ["named"]);
+  assert.deepEqual(windowFrom(now, 4), { startsAt: "2026-11-11T12:00:00.000Z", endsAt: "2026-11-11T16:00:00.000Z" });
+});
+
+test("networkShares names the host, its busiest guests, and folds the rest", () => {
+  const node = { hostOwn: { rx: 10, tx: 0 } };
+  const guests = [
+    { name: "a", rx: 1, tx: 0 },
+    { name: "b", rx: 50, tx: 50 },
+    { name: "c", rx: 5, tx: 0 },
+    { name: "d", rx: 0, tx: 0 },
+  ];
+  assert.deepEqual(networkShares(node, guests, 2), [
+    { label: "Host itself", value: 10, kind: "host" },
+    { label: "b", value: 100, kind: "guest-0" },
+    { label: "c", value: 5, kind: "guest-1" },
+    { label: "2 more", value: 1, kind: "rest" },
+  ]);
+  assert.deepEqual(networkShares({}, []), []);
+});
+
+test("uplinkRates pairs each NIC's readings, busiest first", () => {
+  assert.deepEqual(
+    uplinkRates({ cpu_pressure: 3, net_rx_eno1: 100, net_tx_eno1: 50, net_rx_eno2: 900, net_tx_eno2: 1 }),
+    [
+      { name: "eno2", rx: 900, tx: 1 },
+      { name: "eno1", rx: 100, tx: 50 },
+    ],
+  );
+  assert.deepEqual(uplinkRates(undefined), []);
 });
