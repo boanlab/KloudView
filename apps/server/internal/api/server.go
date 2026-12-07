@@ -375,8 +375,13 @@ func (s *Server) currentMetricResourceIDsWith(r *http.Request, now time.Time, sc
 	return visible
 }
 
-func effectiveResourceHealth(resource domain.Resource, alertHealth map[string]domain.Health, onlineAgents map[string]bool) (domain.Health, bool) {
+func effectiveResourceHealth(resource domain.Resource, alertHealth map[string]domain.Health, onlineAgents map[string]bool, maintenance map[string]bool) (domain.Health, bool) {
 	metricsStale := resource.AgentID != "" && !onlineAgents[resource.AgentID]
+	// Maintenance first: a host under planned work is expected to alert and
+	// to drop off, and showing either would make it look like an incident.
+	if maintenance[resource.ID] || resource.Health == domain.HealthMaintenance {
+		return domain.HealthMaintenance, metricsStale
+	}
 	if health, ok := alertHealth[resource.ID]; ok {
 		return health, metricsStale
 	}
@@ -432,11 +437,16 @@ func (s *Server) getInventory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, inventory)
 }
 func (s *Server) listInventories(w http.ResponseWriter, r *http.Request) {
+	summary := r.URL.Query().Get("summary") == "true"
 	items := []domain.AgentInventory{}
 	for _, inventory := range s.store.Inventories() {
-		if s.authorizeResourceTarget(r, "resources", "read", inventory.NodeID) {
-			items = append(items, inventory)
+		if !s.authorizeResourceTarget(r, "resources", "read", inventory.NodeID) {
+			continue
 		}
+		if summary {
+			inventory.Data = inventorySummary(inventory.Data)
+		}
+		items = append(items, inventory)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -482,14 +492,19 @@ func (s *Server) reconcileInventory(inventory domain.AgentInventory) {
 			// Inventory runs on a slower cycle than cgroup readings, so keys
 			// the metric path owns are carried over instead of being erased
 			// every five minutes.
+			// What operators set -- alias and tags -- is theirs, not the
+			// inventory's, and survives it.
+			var alias string
+			var tags map[string]string
 			if previous, found := s.store.Resource(resourceID); found {
 				for _, key := range metricOwnedAttributes {
 					if value, ok := previous.Attributes[key]; ok {
 						attributes[key] = value
 					}
 				}
+				alias, tags = previous.Alias, previous.Tags
 			}
-			s.store.UpsertResource(domain.Resource{ID: resourceID, Name: name, Type: kind.resourceType, Health: inventoryHealth(item), AgentID: inventory.AgentID, Attributes: attributes, LastSeenAt: observed})
+			s.store.UpsertResource(domain.Resource{ID: resourceID, Name: name, Alias: alias, Type: kind.resourceType, Health: inventoryHealth(item), AgentID: inventory.AgentID, Attributes: attributes, Tags: tags, LastSeenAt: observed})
 			s.store.PutRelation(domain.Relation{ID: stableID("relation", inventory.NodeID+"-"+kind.relationType+"-"+resourceID), SourceID: inventory.NodeID, TargetID: resourceID, Type: kind.relationType})
 		}
 	}
@@ -659,6 +674,7 @@ func (s *Server) listResources(w http.ResponseWriter, r *http.Request) {
 	}
 	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	resourceType := r.URL.Query().Get("type")
+	excludedTypes := typeSet(r.URL.Query().Get("excludeTypes"))
 	health := r.URL.Query().Get("health")
 	lifetime, err := parseLifetimeFilter(r)
 	if err != nil {
@@ -666,6 +682,7 @@ func (s *Server) listResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	alertHealth := s.activeAlertHealth()
+	maintenance := s.inMaintenance(time.Now().UTC())
 	onlineAgents := s.onlineAgentIDs(time.Now().UTC())
 	allowed := s.resourceAuthorizer(r, "resources", "read")
 	filtered := make([]domain.Resource, 0)
@@ -676,8 +693,8 @@ func (s *Server) listResources(w http.ResponseWriter, r *http.Request) {
 		if !lifetime.match(resource) {
 			continue
 		}
-		resource.Health, _ = effectiveResourceHealth(resource, alertHealth, onlineAgents)
-		searchable := strings.ToLower(resource.Name + " " + resource.ID + " " + string(resource.Type))
+		resource.Health, _ = effectiveResourceHealth(resource, alertHealth, onlineAgents, maintenance)
+		searchable := strings.ToLower(resource.Name + " " + resource.Alias + " " + resource.ID + " " + string(resource.Type))
 		for key, value := range resource.Tags {
 			searchable += " " + strings.ToLower(key+"="+value+" "+key+" "+value)
 		}
@@ -687,6 +704,9 @@ func (s *Server) listResources(w http.ResponseWriter, r *http.Request) {
 		if resourceType != "" && string(resource.Type) != resourceType {
 			continue
 		}
+		if excludedTypes[string(resource.Type)] {
+			continue
+		}
 		if health != "" && string(resource.Health) != health {
 			continue
 		}
@@ -694,13 +714,14 @@ func (s *Server) listResources(w http.ResponseWriter, r *http.Request) {
 	}
 	total := len(filtered)
 	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
-		parts, valid := decodeCursor(cursor, 2)
+		parts, valid := decodeCursor(cursor, 3)
 		if !valid {
 			writeError(w, http.StatusBadRequest, "invalid_cursor", "cursor is invalid")
 			return
 		}
+		last := domain.Resource{Type: domain.ResourceType(parts[0]), Name: parts[1], ID: parts[2]}
 		offset = sort.Search(len(filtered), func(index int) bool {
-			return filtered[index].Name > parts[0] || filtered[index].Name == parts[0] && filtered[index].ID > parts[1]
+			return store.ResourceBefore(last, filtered[index])
 		})
 	}
 	if offset > total {
@@ -711,7 +732,7 @@ func (s *Server) listResources(w http.ResponseWriter, r *http.Request) {
 	if end < total {
 		response["nextOffset"] = end
 		last := filtered[end-1]
-		response["nextCursor"] = encodeCursor(last.Name, last.ID)
+		response["nextCursor"] = encodeCursor(string(last.Type), last.Name, last.ID)
 	}
 	writeJSON(w, http.StatusOK, response)
 }
@@ -770,7 +791,8 @@ func (s *Server) getResource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "access_denied", "resource scope is not assigned")
 		return
 	}
-	resource.Health, _ = effectiveResourceHealth(resource, s.activeAlertHealth(), s.onlineAgentIDs(time.Now().UTC()))
+	now := time.Now().UTC()
+	resource.Health, _ = effectiveResourceHealth(resource, s.activeAlertHealth(), s.onlineAgentIDs(now), map[string]bool{resource.ID: s.alertSilenced(resource.ID, now)})
 	writeJSON(w, http.StatusOK, resource)
 }
 
@@ -810,6 +832,12 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request) {
 	}
 	resource.ID = current.ID
 	resource.AgentID = current.AgentID
+	// An agent's resource is described by its agent; only the alias and the
+	// tags are the operator's to set.
+	if current.AgentID != "" {
+		current.Alias, current.Tags = resource.Alias, resource.Tags
+		resource = current
+	}
 	writeJSON(w, http.StatusOK, s.store.UpsertResource(resource))
 }
 
@@ -936,6 +964,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	health := s.activeAlertHealth()
 	onlineAgents := s.onlineAgentIDs(time.Now().UTC())
+	maintenance := s.inMaintenance(time.Now().UTC())
 	latestMetrics := s.store.LatestMetrics()
 	networkRates := s.store.NetworkRates()
 	cells := make([]overviewCell, 0, len(resources))
@@ -944,7 +973,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	attention := make([]overviewCell, 0, attentionLimit)
 	counts := map[string]int{}
 	for _, resource := range resources {
-		resourceHealth, metricsStale := effectiveResourceHealth(resource, health, onlineAgents)
+		resourceHealth, metricsStale := effectiveResourceHealth(resource, health, onlineAgents, maintenance)
 		counts[string(resourceHealth)]++
 		metric := latestMetrics[resource.ID]
 		network := networkRates[resource.ID]
@@ -957,7 +986,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		included = included && (len(selectedTypes) == 0 || selectedTypes[string(resource.Type)])
 		included = included && (selectedHealth == "" || string(resourceHealth) == selectedHealth)
 		included = included && (!anomaliesOnly || (resourceHealth != domain.HealthHealthy && resourceHealth != domain.HealthMaintenance))
-		cell := overviewCell{ID: resource.ID, Name: resource.Name, Type: resource.Type, Health: resourceHealth, GroupID: groupID, CPU: metric.CPU, Memory: metric.Memory, Disk: metric.Disk, Network: network.Rx + network.Tx, NetworkRx: network.Rx, NetworkTx: network.Tx, Stale: metricsStale}
+		cell := overviewCell{ID: resource.ID, Name: resource.DisplayName(), Type: resource.Type, Health: resourceHealth, GroupID: groupID, CPU: metric.CPU, Memory: metric.Memory, Disk: metric.Disk, Network: network.Rx + network.Tx, NetworkRx: network.Rx, NetworkTx: network.Tx, Stale: metricsStale}
 		if resourceHealth != domain.HealthHealthy && resourceHealth != domain.HealthMaintenance {
 			attention = append(attention, cell)
 		}
@@ -995,7 +1024,12 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(groupItems, func(i, j int) bool { return groupItems[i].Name < groupItems[j].Name })
 	priority := map[domain.Health]int{domain.HealthCritical: 0, domain.HealthWarning: 1, domain.HealthUnknown: 2, domain.HealthMaintenance: 3, domain.HealthHealthy: 4}
+	// Machines come first so the cap is never spent on processes before the
+	// nodes, VMs and containers the heatmap draws are in.
 	sort.Slice(cells, func(i, j int) bool {
+		if ri, rj := store.ResourceTypeRank(cells[i].Type), store.ResourceTypeRank(cells[j].Type); ri != rj {
+			return ri < rj
+		}
 		if priority[cells[i].Health] != priority[cells[j].Health] {
 			return priority[cells[i].Health] < priority[cells[j].Health]
 		}
@@ -1259,8 +1293,21 @@ func (s *Server) createRelation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listRelations(w http.ResponseWriter, r *http.Request) {
 	allowed := s.entityAuthorizer(r, "relations", "read")
+	// A relation is left out when either end is of an excluded type: every
+	// process hangs off its host by one, so they outnumber the rest.
+	excluded := map[string]bool{}
+	if excludedTypes := typeSet(r.URL.Query().Get("excludeTypes")); len(excludedTypes) > 0 {
+		for _, resource := range s.store.ListResources() {
+			if excludedTypes[string(resource.Type)] {
+				excluded[resource.ID] = true
+			}
+		}
+	}
 	items := []domain.Relation{}
 	for _, relation := range s.store.ListRelations() {
+		if excluded[relation.SourceID] || excluded[relation.TargetID] {
+			continue
+		}
 		if allowed(relation.SourceID) && allowed(relation.TargetID) {
 			items = append(items, relation)
 		}
@@ -2014,10 +2061,14 @@ func (s *Server) createAlertSilence(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "access_denied", "alert silence scope is not assigned")
 		return
 	}
+	if !s.authorizeSilenceResources(w, r, "create", silence) {
+		return
+	}
 	silence.ID = fmt.Sprintf("alert-silence-%d", time.Now().UnixNano())
 	silence.CreatedBy = s.subjectFromRequest(r)
 	silence = s.store.PutAlertSilence(silence)
 	s.applyAlertSilence(silence)
+	s.invalidateOverview()
 	writeJSON(w, http.StatusCreated, silence)
 }
 
@@ -2040,10 +2091,14 @@ func (s *Server) updateAlertSilence(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "access_denied", "alert silence scope is not assigned")
 		return
 	}
+	if !s.authorizeSilenceResources(w, r, "update", silence) {
+		return
+	}
 	silence.ID = previous.ID
 	silence.CreatedBy = previous.CreatedBy
 	silence = s.store.PutAlertSilence(silence)
 	s.applyAlertSilence(silence)
+	s.invalidateOverview()
 	writeJSON(w, http.StatusOK, silence)
 }
 
@@ -2071,16 +2126,72 @@ func (s *Server) deleteAlertSilence(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "alert silence not found")
 		return
 	}
+	s.invalidateOverview()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// invalidateOverview drops the cached dashboards. A silence puts resources in
+// or out of maintenance, which is their health: an operator who just opened
+// a window should see it at once, not one cache interval later.
+func (s *Server) invalidateOverview() {
+	s.overviewCacheMu.Lock()
+	s.overviewCache = map[string]overviewCacheEntry{}
+	s.overviewCacheMu.Unlock()
+}
+
+// authorizeSilenceResources checks each resource a silence names: it must
+// exist, and the caller must be able to silence it where it sits. A list of
+// IDs is otherwise a way to reach hosts outside the caller's scope.
+func (s *Server) authorizeSilenceResources(w http.ResponseWriter, r *http.Request, action string, silence domain.AlertSilence) bool {
+	for _, id := range silence.ResourceIDs {
+		if _, ok := s.store.Resource(id); !ok {
+			writeError(w, http.StatusBadRequest, "invalid_silence", "unknown resource "+id)
+			return false
+		}
+		if !s.authorizeResourceTarget(r, "alert-rules", action, id) {
+			writeError(w, http.StatusForbidden, "access_denied", "alert silence resource is not assigned")
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) silenceCovers(silence domain.AlertSilence, resourceID string) bool {
+	return silence.Covers(resourceID) && s.store.ResourceMatchesScope(resourceID, silence.ScopePath, silence.Selector)
 }
 
 func (s *Server) alertSilenced(resourceID string, now time.Time) bool {
 	for _, silence := range s.store.ListAlertSilences() {
-		if !now.Before(silence.StartsAt) && now.Before(silence.EndsAt) && s.store.ResourceMatchesScope(resourceID, silence.ScopePath, silence.Selector) {
+		if silence.ActiveAt(now) && s.silenceCovers(silence, resourceID) {
 			return true
 		}
 	}
 	return false
+}
+
+// inMaintenance is every resource an active silence covers. Planned work is
+// shown as planned work: a host being rebooted under a silence would
+// otherwise read as an outage on every map.
+func (s *Server) inMaintenance(now time.Time) map[string]bool {
+	covered := map[string]bool{}
+	active := []domain.AlertSilence{}
+	for _, silence := range s.store.ListAlertSilences() {
+		if silence.ActiveAt(now) {
+			active = append(active, silence)
+		}
+	}
+	if len(active) == 0 {
+		return covered
+	}
+	for _, resource := range s.store.ListResources() {
+		for _, silence := range active {
+			if s.silenceCovers(silence, resource.ID) {
+				covered[resource.ID] = true
+				break
+			}
+		}
+	}
+	return covered
 }
 
 func (s *Server) applyAlertSilence(silence domain.AlertSilence) {
@@ -2091,7 +2202,7 @@ func (s *Server) applyAlertSilence(silence domain.AlertSilence) {
 		return
 	}
 	for _, alert := range s.store.ListAlerts() {
-		if alert.Status == "resolved" || alert.Status == "silenced" || !s.store.ResourceMatchesScope(alert.ResourceID, silence.ScopePath, silence.Selector) {
+		if alert.Status == "resolved" || alert.Status == "silenced" || !s.silenceCovers(silence, alert.ResourceID) {
 			continue
 		}
 		alert.Status = "silenced"
@@ -2496,6 +2607,9 @@ func (s *Server) completeOperation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "operation_not_running", "operation is not running for this agent")
 		return
 	}
+	if operation.BatchID != "" {
+		s.store.AdvanceBatch(operation.BatchID)
+	}
 	writeJSON(w, http.StatusOK, operation)
 }
 
@@ -2518,6 +2632,33 @@ func (s *Server) evaluateAccess(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, s.access.Evaluate(request))
+}
+
+// evaluateAccessBatch answers several decisions in one round trip, for the
+// caller's own subject only: the console asks about every action it can show.
+func (s *Server) evaluateAccessBatch(w http.ResponseWriter, r *http.Request) {
+	subject := s.subjectFromRequest(r)
+	if subject == "" {
+		writeError(w, http.StatusUnauthorized, "subject_required", "authenticated subject is required")
+		return
+	}
+	var body struct {
+		Requests []access.Request `json:"requests"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if len(body.Requests) > 200 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "at most 200 requests")
+		return
+	}
+	items := make([]access.Decision, 0, len(body.Requests))
+	for _, request := range body.Requests {
+		request.SubjectID = subject
+		items = append(items, s.access.Evaluate(request))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) listRoles(w http.ResponseWriter, _ *http.Request) {

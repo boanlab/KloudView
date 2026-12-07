@@ -52,6 +52,13 @@ export const state = {
   liveRollout: null,
   liveInventories: [],
   liveResources: [],
+  // Processes are most of a fleet and only a few pages show them, so they are
+  // loaded apart from the rest, when one of those pages is open.
+  liveProcesses: [],
+  liveProcessesAt: 0,
+  // The full inventory report of the agent whose page is open; the list
+  // carries reports without their process lists.
+  inventoryDetail: null,
   liveFilteredResources: [],
   liveResourceTotal: 0,
   liveRelations: [],
@@ -63,6 +70,11 @@ export const state = {
   liveUtilization: null,
   utilFilter: "all",
   utilQuery: "",
+  // Utilization > Network: the breakdown, the group it is narrowed to and
+  // the node opened in it.
+  liveNetwork: null,
+  netGroup: "",
+  netFocus: "",
   utilTab: "nodes",
   // Which number the workload ranking answers. A memory incident is not
   // served by a list sorted by CPU.
@@ -71,6 +83,8 @@ export const state = {
   // Alerts picked to become one incident, held by id so the choice survives
   // filtering, paging and the periodic refresh.
   alertsPicked: [],
+  resourcesPicked: [],
+  agentsPicked: [],
   incidentFilter: "all",
   opQuery: "",
   opStatus: "all",
@@ -106,6 +120,7 @@ export const state = {
   liveScopes: [],
   liveBindings: [],
   liveOperations: [],
+  liveBatches: [],
   liveAlertRules: [],
   liveAlertSilences: [],
   liveAlertInhibitions: [],

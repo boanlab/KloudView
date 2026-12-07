@@ -157,6 +157,16 @@ func validateAlertSilence(silence domain.AlertSilence) error {
 			return fmt.Errorf("selector keys and values are required")
 		}
 	}
+	if len(silence.ResourceIDs) > 500 {
+		return fmt.Errorf("a silence names at most 500 resources")
+	}
+	seen := map[string]bool{}
+	for _, id := range silence.ResourceIDs {
+		if strings.TrimSpace(id) == "" || seen[id] {
+			return fmt.Errorf("resource ids must be non-empty and unique")
+		}
+		seen[id] = true
+	}
 	return nil
 }
 
@@ -392,6 +402,10 @@ func validateGroup(group *domain.Group) (string, error) {
 func validateResource(resource *domain.Resource) error {
 	if err := validateName(resource.Name); err != nil {
 		return err
+	}
+	resource.Alias = strings.TrimSpace(resource.Alias)
+	if len(resource.Alias) > nameLimit {
+		return fmt.Errorf("alias is longer than %d characters", nameLimit)
 	}
 	switch resource.Type {
 	case domain.ResourceNode, domain.ResourceHypervisor, domain.ResourceVM, domain.ResourceContainer, domain.ResourceProcess:

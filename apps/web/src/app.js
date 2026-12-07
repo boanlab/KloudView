@@ -9,16 +9,24 @@ import { applyTheme, getTheme, setTheme } from "./theme.js";
 import {
   escapeHTML,
   alertPickNoun,
+  batchProgress,
+  bulkOutcome,
   chartMarks,
+  chunked,
+  settleEach,
   failureCard,
+  maintenanceWindows,
+  windowFrom,
   heatmapTier,
   incidentTitleFor,
   formatBytes,
   keyValues,
   localDateTime,
+  networkShares,
   setHTML,
   statusClass,
   terminalDockView,
+  uplinkRates,
 } from "./ui.js";
 
 const $ = (s) => document.querySelector(s);
@@ -401,25 +409,71 @@ function overview() {
   );
 }
 
-function liveResourceTable(data) {
+function liveResourceTable(data, pickable = false) {
   let metrics = new Map(
       (state.liveOverview?.cells || []).map((x) => [x.id, x]),
     ),
     groupNames = new Map(state.liveGroups.map((x) => [x.id, x.name]));
-  return `<div class="table-wrap"><table class="table"><thead><tr><th>Resource</th><th>Type</th><th>Address</th><th>Health</th><th>Group</th><th>Agent</th><th>Updated</th><th>Actions</th></tr></thead><tbody>${data
+  const picked = new Set(state.resourcesPicked);
+  const pageAll = data.length > 0 && data.every((r) => picked.has(r.id));
+  const pickHead = pickable
+    ? `<th class="pick-col"><input type="checkbox" data-resource-pick-page ${pageAll ? "checked" : ""} aria-label="Select this page"></th>`
+    : "";
+  const pickCell = (r) =>
+    pickable
+      ? `<td class="pick-col"><input type="checkbox" data-resource-pick="${escapeHTML(r.id)}" ${picked.has(r.id) ? "checked" : ""} aria-label="Select"></td>`
+      : "";
+  return `<div class="table-wrap"><table class="table"><thead><tr>${pickHead}<th>Resource</th><th>Type</th><th>Address</th><th>Health</th><th>Group</th><th>Agent</th><th>Updated</th><th>Actions</th></tr></thead><tbody>${data
     .map((r) => {
       let m = metrics.get(r.id) || {},
         membership = structuralGroup(r.id),
         health = m.health || r.health || "unknown";
       // A terminated resource is a record: its last health is history, not state.
       if (r.terminatedAt)
-        return `<tr class="row-terminated" data-live-resource="${r.id}"><td><div class="resource"><span class="resource-icon">${String(r.type).slice(0, 2).toUpperCase()}</span><div>${escapeHTML(r.name)}<div class="muted mono" data-i18n-skip>${escapeHTML(resourceIdentity(r))}</div></div></div></td><td class="mono">${escapeHTML(t(TYPE_LABELS[r.type] || r.type))}</td><td class="mono">${escapeHTML(addressOf(r))}</td><td class="muted"><i class="dot"></i>Terminated</td><td>${escapeHTML(membership?.name || "Ungrouped")}</td><td class="mono">${r.agentId || "—"}</td><td class="mono muted">${formatWhen(r.terminatedAt)}</td><td><span class="muted">Read-only</span></td></tr>`;
-      return `<tr data-live-resource="${r.id}"><td><div class="resource"><span class="resource-icon">${String(r.type).slice(0, 2).toUpperCase()}</span><div>${escapeHTML(r.name)}<div class="muted mono" data-i18n-skip>${escapeHTML(resourceIdentity(r))}</div></div></div></td><td class="mono">${escapeHTML(t(TYPE_LABELS[r.type] || r.type))}</td><td class="mono">${escapeHTML(addressOf(r))}</td><td class="${healthTone(health)}"><i class="dot"></i>${health}</td><td>${escapeHTML(membership?.name || "Ungrouped")}</td><td class="mono">${r.agentId || "—"}</td><td class="mono muted">${new Date(r.updatedAt).toLocaleTimeString()}</td><td><button class="btn btn-sm" data-action="edit-resource" data-resource-id="${r.id}">Edit</button> ${r.agentId ? "" : `<button class="btn btn-sm btn-danger" data-action="delete-resource" data-target-name="${escapeHTML(r.name || "")}" data-resource-id="${r.id}">Delete</button>`}</td></tr>`;
+        return `<tr class="row-terminated" data-live-resource="${r.id}">${pickCell(r)}<td><div class="resource"><span class="resource-icon">${String(r.type).slice(0, 2).toUpperCase()}</span><div>${escapeHTML(r.name)}<div class="muted mono" data-i18n-skip>${escapeHTML(resourceIdentity(r))}</div></div></div></td><td class="mono">${escapeHTML(t(TYPE_LABELS[r.type] || r.type))}</td><td class="mono">${escapeHTML(addressOf(r))}</td><td class="muted"><i class="dot"></i>Terminated</td><td>${escapeHTML(membership?.name || "Ungrouped")}</td><td class="mono">${r.agentId || "—"}</td><td class="mono muted">${formatWhen(r.terminatedAt)}</td><td><span class="muted">Read-only</span></td></tr>`;
+      return `<tr class="${picked.has(r.id) ? "picked" : ""}" data-live-resource="${r.id}">${pickCell(r)}<td><div class="resource"><span class="resource-icon">${String(r.type).slice(0, 2).toUpperCase()}</span><div>${escapeHTML(r.name)}<div class="muted mono" data-i18n-skip>${escapeHTML(resourceIdentity(r))}</div></div></div></td><td class="mono">${escapeHTML(t(TYPE_LABELS[r.type] || r.type))}</td><td class="mono">${escapeHTML(addressOf(r))}</td><td class="${healthTone(health)}"><i class="dot"></i>${health}</td><td>${escapeHTML(membership?.name || "Ungrouped")}</td><td class="mono">${r.agentId || "—"}</td><td class="mono muted">${new Date(r.updatedAt).toLocaleTimeString()}</td><td><button class="btn btn-sm" data-action="edit-resource" data-resource-id="${r.id}">Edit</button> ${r.agentId ? "" : `<button class="btn btn-sm btn-danger" data-action="delete-resource" data-target-name="${escapeHTML(r.name || "")}" data-resource-id="${r.id}">Delete</button>`}</td></tr>`;
     })
     .join("") ||
     (!state.apiOnline
       ? skeletonRows(12, 8)
-      : '<tr><td colspan="8"><div class="empty">No resources match the current filters</div></td></tr>')}</tbody></table></div>`;
+      : `<tr><td colspan="${pickable ? 9 : 8}"><div class="empty">No resources match the current filters</div></td></tr>`)}</tbody></table></div>`;
+}
+
+// The bar over the resources table once rows are picked. Picks are kept by id,
+// so they survive paging and the refresh; "Select all" takes every resource
+// under the current search and filters, not just the page on screen.
+function resourcePickBar() {
+  const count = state.resourcesPicked.length;
+  if (!count) return "";
+  const total = state.liveResourceTotal || 0;
+  return `<div class="filterbar attach-bar"><span><b class="mono">${count}</b> <span>${count === 1 ? "resource selected" : "resources selected"}</span></span>${total > count ? `<button class="btn btn-sm" data-action="pick-all-resources">Select all ${total} matching</button>` : ""}<button class="btn" data-action="bulk-set-tag">Set tag…</button><button class="btn" data-action="bulk-remove-tag">Remove tag…</button><button class="btn" data-action="bulk-add-group">Add to group…</button><button class="btn btn-danger" data-action="bulk-delete-resources">Delete…</button><button class="btn" data-action="clear-resource-picks">Clear</button></div>`;
+}
+
+// The query the resources page is showing, without its paging.
+function resourceFilterParams() {
+  const parameters = new URLSearchParams({ q: state.query || "" });
+  if (state.resourceType) parameters.set("type", state.resourceType);
+  if (state.resourceHealth) parameters.set("health", state.resourceHealth);
+  if (state.resourceLifecycle) parameters.set("lifecycle", state.resourceLifecycle);
+  return parameters;
+}
+
+// One bulk change over every picked resource, in requests the server takes.
+async function bulkResources(change) {
+  let updated = 0;
+  const failed = [];
+  for (const ids of chunked(state.resourcesPicked, 1000)) {
+    const result = await api("/api/v1/resources/bulk", {
+      method: "POST",
+      body: JSON.stringify({ resourceIds: ids, ...change }),
+    });
+    updated += (result.updated || []).length;
+    failed.push(...(result.failed || []));
+  }
+  await hydrate();
+  await loadResources(state.query, true);
+  toast(failed.length ? "Bulk change partly applied" : "Bulk change applied", bulkOutcome(updated, failed));
+  if (!failed.length) state.resourcesPicked = [];
 }
 
 function infrastructure() {
@@ -436,7 +490,7 @@ function infrastructure() {
       "Browse and manage every physical, virtual, and container resource",
       `<button class="btn" data-action="export">${icon("download")}Export</button>`,
     ) +
-    `<div class="filterbar"><input id="resource-filter" placeholder="Filter resources…" value="${escapeHTML(state.query)}"><button class="filter-chip ${!state.resourceType ? "active" : ""}" data-resource-filter="all">All</button><button class="filter-chip ${state.resourceType === "node" ? "active" : ""}" data-resource-filter="node">Node</button><button class="filter-chip ${state.resourceType === "vm" ? "active" : ""}" data-resource-filter="vm">VM</button><button class="filter-chip ${state.resourceType === "container" ? "active" : ""}" data-resource-filter="container">Container</button><button class="filter-chip ${state.resourceType === "process" ? "active" : ""}" data-resource-filter="process">Process</button><span class="filter-divider"></span><button class="filter-chip ${state.resourceHealth === "critical" ? "active" : ""}" data-resource-filter="critical" title="Show only critical resources">Critical only</button><button class="filter-chip ${state.resourceLifecycle === "terminated" ? "active" : ""}" data-resource-filter="terminated" title="Show VMs, containers, and processes that stopped being reported">Terminated</button><span class="result-count">${pageStart}–${pageEnd} of ${state.liveResourceTotal} resources</span></div>${card("Resources", `${liveResourceTable(data)}<div class="pagination"><button class="btn btn-sm" data-resource-page="previous" ${state.resourceOffset === 0 ? "disabled" : ""}>Previous</button><span class="mono muted">Page ${Math.floor(state.resourceOffset / state.resourcePageSize) + 1} of ${Math.max(1, Math.ceil(state.liveResourceTotal / state.resourcePageSize))}</span><button class="btn btn-sm" data-resource-page="next" ${state.resourceOffset + state.resourcePageSize >= state.liveResourceTotal ? "disabled" : ""}>Next</button></div>`, "")}`
+    `<div class="filterbar"><input id="resource-filter" placeholder="Filter resources…" value="${escapeHTML(state.query)}"><button class="filter-chip ${!state.resourceType ? "active" : ""}" data-resource-filter="all">All</button><button class="filter-chip ${state.resourceType === "node" ? "active" : ""}" data-resource-filter="node">Node</button><button class="filter-chip ${state.resourceType === "hypervisor" ? "active" : ""}" data-resource-filter="hypervisor">Hypervisor</button><button class="filter-chip ${state.resourceType === "vm" ? "active" : ""}" data-resource-filter="vm">VM</button><button class="filter-chip ${state.resourceType === "container" ? "active" : ""}" data-resource-filter="container">Container</button><button class="filter-chip ${state.resourceType === "process" ? "active" : ""}" data-resource-filter="process">Process</button><span class="filter-divider"></span><button class="filter-chip ${state.resourceHealth === "critical" ? "active" : ""}" data-resource-filter="critical" title="Show only critical resources">Critical only</button><button class="filter-chip ${state.resourceLifecycle === "terminated" ? "active" : ""}" data-resource-filter="terminated" title="Show VMs, containers, and processes that stopped being reported">Terminated</button><span class="result-count">${pageStart}–${pageEnd} of ${state.liveResourceTotal} resources</span></div>${resourcePickBar()}${card("Resources", `${liveResourceTable(data, true)}<div class="pagination"><button class="btn btn-sm" data-resource-page="previous" ${state.resourceOffset === 0 ? "disabled" : ""}>Previous</button><span class="mono muted">Page ${Math.floor(state.resourceOffset / state.resourcePageSize) + 1} of ${Math.max(1, Math.ceil(state.liveResourceTotal / state.resourcePageSize))}</span><button class="btn btn-sm" data-resource-page="next" ${state.resourceOffset + state.resourcePageSize >= state.liveResourceTotal ? "disabled" : ""}>Next</button></div>`, "")}`
   );
 }
 
@@ -470,10 +524,7 @@ function resourceBandMetric(resource, cell) {
 // inventory writes when it discovers the guest.
 function hostOfResource(resource) {
   if (!["vm", "container", "process"].includes(resource.type)) return "";
-  const link = (state.liveRelations || []).find(
-    (r) => r.targetId === resource.id && ["hosts", "runs"].includes(r.type),
-  );
-  return link?.sourceId || "";
+  return hostResource(resource.id, resource)?.id || "";
 }
 
 function liveResourceDetailPage() {
@@ -583,6 +634,20 @@ function liveResourceDetailPage() {
   const groupName = structuralGroup(resource.id)?.name || "Ungrouped";
 
   const trendSection = resourceTrend(state.resourceMetrics, resource);
+  // A node's physical NICs, from the last sample. Guest and bridge traffic is
+  // not here: it is counted where it leaves the machine.
+  const uplinks = uplinkRates((state.resourceMetrics || []).at(-1)?.values);
+  const uplinkCard = uplinks.length
+    ? `<div style="height:12px"></div>${card(
+        "Uplinks",
+        `<div class="table-wrap"><table class="table"><thead><tr><th>Interface</th><th class="num">RX</th><th class="num">TX</th></tr></thead><tbody>${uplinks
+          .map(
+            (nic) =>
+              `<tr><td class="mono" data-i18n-skip>${escapeHTML(nic.name)}</td><td class="mono num">${formatBytes(nic.rx)}/s</td><td class="mono num">${formatBytes(nic.tx)}/s</td></tr>`,
+          )
+          .join("")}</tbody></table></div>`,
+      )}`
+    : "";
   const overviewTab =
     `${trendSection}<div style="height:12px"></div>` +
     `<div class="detail-layout"><div>${card(
@@ -613,7 +678,7 @@ function liveResourceDetailPage() {
     )}</div><div>${card(
       "Resource facts",
       `<div class="spec-grid"><div class="spec"><label>Type</label><span class="mono">${escapeHTML(resource.type)}</span></div><div class="spec"><label>Group</label><span>${escapeHTML(groupName)}</span></div><div class="spec"><label>Agent</label>${resource.agentId ? `<button class="link mono" data-live-agent-id="${escapeHTML(resource.agentId)}">${escapeHTML(resource.agentId)}</button>` : '<span class="mono">—</span>'}</div><div class="spec"><label>Last update</label><span class="mono">${formatWhen(resource.updatedAt)}</span></div>${attributes.map(([k, v]) => `<div class="spec"><label>${escapeHTML(labelFromKey(k))}</label><span class="mono">${escapeHTML(String(v))}</span></div>`).join("")}</div>`,
-    )}</div></div>`;
+    )}${uplinkCard}</div></div>`;
 
   const subTab = card(
     "Sub-resources",
@@ -709,7 +774,7 @@ function liveResourceDetailPage() {
   return `<div class="breadcrumb"><button class="link" data-page="infrastructure">Infrastructure</button> / <span>${escapeHTML(resource.name)}</span></div>${pageHead(
     `${escapeHTML(resource.name)} ${headBadges}`,
     `${resource.type} · ${escapeHTML(groupName)} · ${resource.id}`,
-    `${resource.agentId && ["node", "hypervisor"].includes(resource.type) ? '<button class="btn btn-primary" data-action="connect-terminal">Open terminal</button>' : ""}`,
+    `${maintenanceWindows(state.liveAlertSilences, resource.id).length ? `<button class="btn" data-action="end-maintenance" data-resource-id="${escapeHTML(resource.id)}" data-target-name="${escapeHTML(resource.name || "")}">End maintenance</button>` : `<button class="btn" data-action="resource-maintenance" data-resource-id="${escapeHTML(resource.id)}">Maintenance…</button>`}${resource.agentId && ["node", "hypervisor"].includes(resource.type) ? '<button class="btn btn-primary" data-action="connect-terminal">Open terminal</button>' : ""}`,
     true,
   )}<div class="grid kpis">${kpi("CPU", pct(metric.cpu), isProcess || isContainer ? "Share of all cores" : isGuest ? (guestCores ? `Share of ${guestCores} vCPU` : "Share of its own cores") : ofTotal(shareOf(cap?.cores, metric.cpu), cap?.cores, "cores") || "Share of all cores", band(metric.cpu), "", metric.cpu)}${kpi("MEMORY", pct(metric.memory), isProcess ? ofTotal(guestMemoryUsed, hostMemoryOf(resource)) || "Share of installed memory" : isGuest ? ofTotal(guestMemoryUsed, guestMemory) || (isContainer ? "Share of installed memory" : "Share of assigned memory") : ofTotal(shareOf(cap?.memoryBytes, metric.memory), cap?.memoryBytes) || "Share of installed memory", band(metric.memory), "", metric.memory)}${isGuest ? "" : kpi("DISK", pct(metric.disk), ofTotal((diskTotal * Number(metric.disk || 0)) / 100, diskTotal) || "Share of disk capacity", band(metric.disk), "", metric.disk)}${isProcess ? kpi("THREADS", resource.attributes?.threads || "—", "Running now") : kpi("NETWORK", rates ? `<span class="kpi-split"><span>↓ ${formatBytes(rates.rx)}/s</span><span>↑ ${formatBytes(rates.tx)}/s</span></span>` : formatBytes(metric.network || 0) + "/s", rates ? "Receive / transmit" : "Receive and transmit")}</div>${tabBar}${body}`;
 }
@@ -761,7 +826,7 @@ function alertsPage() {
       "Monitor, acknowledge, and resolve infrastructure anomalies",
       `<button class="btn" data-action="silence">Silence rules</button><button class="btn btn-primary" data-action="new-rule">+ New alert rule</button>`,
     ) +
-    `<div class="grid kpis">${tile("firing", "FIRING", String(count("firing")), "Active conditions", count("firing") ? "critical" : "calm")}${tile("acknowledged", "ACKNOWLEDGED", String(count("acknowledged")), "Under investigation", count("acknowledged") ? "warn" : "calm")}${tile("critical", "CRITICAL", String(count("critical")), "Immediate attention", count("critical") ? "critical" : "calm")}${tile("resolved", "RESOLVED", String(count("resolved")), "Historical alerts", "ok")}</div>${alertPickBar(all.length > 0)}<div class="card"><div class="table-wrap"><table class="table"><thead><tr><th class="pick-col"></th><th>Alert</th><th>Severity</th><th>Status</th><th>Condition</th><th>Updated</th><th>Actions</th></tr></thead><tbody>${data.length ? slice.map((a) => `<tr class="${state.alertsPicked.includes(a.id) ? "picked" : ""}"><td class="pick-col"><input type="checkbox" data-alert-pick="${escapeHTML(a.id)}" ${state.alertsPicked.includes(a.id) ? "checked" : ""}></td><td><div class="resource" data-live-resource="${escapeHTML(a.resourceId)}" title="Inspect resource"><span class="resource-icon">AL</span><div>${escapeHTML(a.name)}<div class="muted mono">${a.resourceId}</div></div></div></td><td class="${a.status === "resolved" ? "muted" : a.severity === "warning" ? "warn" : "critical"}">${a.severity}</td><td><span class="status-pill ${a.status === "firing" ? "critical" : a.status === "resolved" ? "ok" : "warn"}">${a.status}</span>${a.inhibited ? ` <span class="status-pill" title="${escapeHTML("An inhibition policy suppressed the notification for this alert. Nobody was paged.")}">inhibited</span>` : ""}</td><td class="prose"><div class="clamp" title="${escapeHTML(summaryLabel(a.summary) || "Metric rule condition")}">${escapeHTML(summaryLabel(a.summary) || "Metric rule condition")}</div>${a.ruleId ? `<div class="muted">${escapeHTML(ruleNames.get(a.ruleId) || a.ruleId)}</div>` : ""}</td><td class="mono muted">${formatWhen(a.updatedAt)}</td><td>${a.status === "firing" ? `<button class="btn btn-sm" data-action="ack-alert" data-alert-id="${a.id}">Acknowledge</button> ` : ""}${a.status !== "resolved" ? `<button class="btn btn-sm" data-action="resolve-alert" data-alert-id="${a.id}">Resolve</button> ` : ""}<button class="btn btn-sm btn-danger" data-action="delete-alert" data-target-name="${escapeHTML(a.name || a.resourceId || "")}" data-alert-id="${a.id}">Delete</button></td></tr>`).join("") : `<tr><td colspan="7"><div class="empty">${all.length ? "No alert matches this filter" : "No server alerts"}</div></td></tr>`}</tbody></table></div>${bar}</div>`
+    `<div class="grid kpis">${tile("firing", "FIRING", String(count("firing")), "Active conditions", count("firing") ? "critical" : "calm")}${tile("acknowledged", "ACKNOWLEDGED", String(count("acknowledged")), "Under investigation", count("acknowledged") ? "warn" : "calm")}${tile("critical", "CRITICAL", String(count("critical")), "Immediate attention", count("critical") ? "critical" : "calm")}${tile("resolved", "RESOLVED", String(count("resolved")), "Historical alerts", "ok")}</div>${alertPickBar(all.length > 0)}<div class="card"><div class="table-wrap"><table class="table"><thead><tr><th class="pick-col"></th><th>Alert</th><th>Severity</th><th>Status</th><th>Condition</th><th>Updated</th><th>Actions</th></tr></thead><tbody>${data.length ? slice.map((a) => `<tr class="${state.alertsPicked.includes(a.id) ? "picked" : ""}"><td class="pick-col"><input type="checkbox" data-alert-pick="${escapeHTML(a.id)}" ${state.alertsPicked.includes(a.id) ? "checked" : ""}></td><td><div class="resource" data-live-resource="${escapeHTML(a.resourceId)}" title="Inspect resource"><span class="resource-icon">AL</span><div>${escapeHTML(a.name)}<div class="muted mono">${a.resourceId}</div></div></div></td><td class="${a.status === "resolved" ? "muted" : a.severity === "warning" ? "warn" : "critical"}">${a.severity}</td><td><span class="status-pill ${a.status === "firing" ? "critical" : a.status === "resolved" ? "ok" : "warn"}">${a.status}</span>${a.inhibited ? ` <span class="status-pill" title="${escapeHTML("An inhibition policy suppressed the notification for this alert. Nobody was paged.")}">inhibited</span>` : ""}</td><td class="prose"><div class="clamp" title="${escapeHTML(summaryLabel(a.summary) || "Metric rule condition")}">${escapeHTML(summaryLabel(a.summary) || "Metric rule condition")}</div>${a.ruleId ? `<div class="muted">${escapeHTML(ruleNames.get(a.ruleId) || a.ruleId)}</div>` : ""}</td><td class="mono muted">${formatWhen(a.updatedAt)}</td><td>${a.status === "firing" ? `<button class="btn btn-sm" data-action="ack-alert" data-alert-id="${a.id}">Acknowledge</button> ` : ""}${a.status !== "resolved" ? `<button class="btn btn-sm" data-action="resolve-alert" data-alert-id="${a.id}">Resolve</button> ` : ""}${a.status !== "resolved" && a.status !== "silenced" && a.resourceId ? `<button class="btn btn-sm" data-action="silence-alert" data-alert-id="${escapeHTML(a.id)}">Silence…</button> ` : ""}<button class="btn btn-sm btn-danger" data-action="delete-alert" data-target-name="${escapeHTML(a.name || a.resourceId || "")}" data-alert-id="${a.id}">Delete</button></td></tr>`).join("") : `<tr><td colspan="7"><div class="empty">${all.length ? "No alert matches this filter" : "No server alerts"}</div></td></tr>`}</tbody></table></div>${bar}</div>`
   );
 }
 
@@ -906,6 +971,7 @@ function utilizationPage() {
     ["trends", "Trends & forecast", ""],
     ["rightsizing", "Rightsizing", reclaimNodes.length + scaleNodes.length],
     ["groups", "Group rollup", u.groups.length],
+    ["network", "Network", ""],
   ];
   let tab = state.utilTab;
   if (!tabs.some(([key]) => key === tab)) tab = "nodes";
@@ -943,13 +1009,165 @@ function utilizationPage() {
           ? rightsizing
           : tab === "groups"
             ? groupsTab
-            : nodesTab)
+            : tab === "network"
+              ? networkTab()
+              : nodesTab)
+  );
+}
+
+// The network breakdown is fetched when its tab is drawn and kept for ten
+// seconds: it walks every host and relation, and no other page needs it.
+// The focus being fetched, or null when nothing is: "" is the fleet view.
+let networkLoading = null;
+function wantNetwork() {
+  const focus = state.netFocus || "";
+  const held = state.liveNetwork;
+  if (networkLoading === focus) return;
+  if (held && held.focus === focus && Date.now() - held.at < 10000) return;
+  networkLoading = focus;
+  api("/api/v1/network" + (focus ? `?nodeId=${encodeURIComponent(focus)}` : ""))
+    .then((data) => {
+      state.liveNetwork = { ...data, focus, at: Date.now() };
+      render();
+    })
+    .catch(() => {
+      state.liveNetwork = { groups: [], nodes: [], topGuests: [], focus, at: Date.now() };
+      if (focus) state.netFocus = "";
+      render();
+    })
+    .finally(() => {
+      networkLoading = null;
+    });
+}
+
+const NET_SHARE_COLORS = {
+  host: "var(--dim)",
+  "guest-0": "var(--blue)",
+  "guest-1": "var(--purple)",
+  "guest-2": "var(--amber)",
+  "guest-3": "#45d49b",
+  rest: "var(--line)",
+};
+
+// Where the network load is, one level at a time: groups, the hosts in the
+// chosen one, and the NICs and guests of the host opened.
+function networkTab() {
+  wantNetwork();
+  const data = state.liveNetwork;
+  if (!data) return `<div class="card"><div class="card-body"><span class="sk sk-chart"></span></div></div>`;
+  const rate = (value) => `${formatBytes(Number(value || 0))}/s`;
+  const total = (flow) => Number(flow?.rx || 0) + Number(flow?.tx || 0);
+  // A bar against the busiest row, so ranks read at a glance.
+  const bar = (value, peak) =>
+    `<span class="net-bar"><i style="width:${peak > 0 ? Math.max(2, (value / peak) * 100).toFixed(1) : 0}%"></i></span>`;
+  const groups = data.groups || [];
+  const groupPeak = Math.max(0, ...groups.map(total));
+  const groupRows = groups.length
+    ? groups
+        .map(
+          (g) =>
+            `<tr class="${state.netGroup === g.id ? "picked" : ""}" data-net-group="${escapeHTML(g.id)}"><td><div class="resource"><span class="resource-icon">GR</span>${escapeHTML(g.name)}</div></td><td class="mono">${escapeHTML(g.type)}</td><td class="mono num">${g.nodes}</td><td class="mono num">${rate(g.rx)}</td><td class="mono num">${rate(g.tx)}</td><td>${bar(total(g), groupPeak)}</td></tr>`,
+        )
+        .join("")
+    : '<tr><td colspan="6"><div class="empty">No groups hold a host</div></td></tr>';
+  const nodes = (data.nodes || []).filter(
+    (n) => !state.netGroup || (n.groupIds || []).includes(state.netGroup),
+  );
+  const nodePeak = Math.max(0, ...nodes.map(total));
+  const nodePage = pagedList(nodes, "netNodes");
+  const groupName = groups.find((g) => g.id === state.netGroup)?.name;
+  const nodeRows = nodes.length
+    ? nodePage.slice
+        .map((n) => {
+          const nic = (n.uplinks || [])[0];
+          return `<tr class="${state.netFocus === n.id ? "picked" : ""}" data-net-node="${escapeHTML(n.id)}"><td><div class="resource"><span class="resource-icon">${String(n.type).slice(0, 2).toUpperCase()}</span>${escapeHTML(n.name)}</div></td><td class="mono num">${rate(n.rx)}</td><td class="mono num">${rate(n.tx)}</td><td>${bar(total(n), nodePeak)}</td><td class="mono" data-i18n-skip>${nic ? `${escapeHTML(nic.name)} · ${rate(total(nic))}` : "—"}</td><td class="mono num">${n.guestCount ? `${n.guestCount} · ${rate(total(n.guests))}` : "—"}</td><td class="mono num">${rate(total(n.hostOwn))}</td></tr>`;
+        })
+        .join("")
+    : '<tr><td colspan="7"><div class="empty">No hosts report network</div></td></tr>';
+
+  const focus = state.netFocus && (data.nodes || []).find((n) => n.id === state.netFocus);
+  let detail = "";
+  if (focus) {
+    const guests = data.focus === focus.id ? data.guests || [] : [];
+    const shares = networkShares(focus, guests);
+    const sum = shares.reduce((acc, share) => acc + share.value, 0);
+    const composition = shares.length
+      ? `<div class="net-stack">${shares
+          .map(
+            (share) =>
+              `<i style="width:${((share.value / sum) * 100).toFixed(2)}%;background:${NET_SHARE_COLORS[share.kind]}" data-tip="${escapeHTML([share.label, rate(share.value)].join(" · "))}"></i>`,
+          )
+          .join("")}</div><div class="metric-legend net-legend">${shares
+          .map(
+            (share) =>
+              `<span><i style="background:${NET_SHARE_COLORS[share.kind]}"></i>${escapeHTML(share.label)} <b>${rate(share.value)}</b></span>`,
+          )
+          .join("")}</div>`
+      : '<div class="empty">No traffic on this host</div>';
+    const local = total(focus.local)
+      ? `<div class="muted" style="margin-top:8px">${escapeHTML(`At least ${rate(total(focus.local))} went between guests on this host without reaching an uplink.`)}</div>`
+      : "";
+    const uplinks = (focus.uplinks || []).length
+      ? `<div class="table-wrap"><table class="table"><thead><tr><th>Interface</th><th class="num">RX</th><th class="num">TX</th></tr></thead><tbody>${focus.uplinks
+          .map(
+            (nic) =>
+              `<tr><td class="mono" data-i18n-skip>${escapeHTML(nic.name)}</td><td class="mono num">${rate(nic.rx)}</td><td class="mono num">${rate(nic.tx)}</td></tr>`,
+          )
+          .join("")}</tbody></table></div>`
+      : '<div class="empty">This agent reports no per-NIC rates</div>';
+    const guestRows = guests.length
+      ? `<div class="table-wrap"><table class="table"><thead><tr><th>Guest</th><th>Type</th><th class="num">RX</th><th class="num">TX</th></tr></thead><tbody>${guests
+          .map(
+            (g) =>
+              `<tr data-live-resource="${escapeHTML(g.id)}"><td>${escapeHTML(g.name)}</td><td class="mono">${escapeHTML(t(TYPE_LABELS[g.type] || g.type))}</td><td class="mono num">${rate(g.rx)}</td><td class="mono num">${rate(g.tx)}</td></tr>`,
+          )
+          .join("")}</tbody></table></div>`
+      : '<div class="empty">No guests on this host</div>';
+    detail =
+      '<div style="height:12px"></div>' +
+      card(
+        `<span class="verbatim" data-i18n-skip>${escapeHTML(focus.name)}</span>`,
+        `<div class="card-body">${composition}${local}</div><div class="net-detail"><div><div class="section-label">Uplinks</div>${uplinks}</div><div><div class="section-label">Guests</div>${guestRows}</div></div>`,
+        `<span class="mono muted">${rate(focus.rx)} in · ${rate(focus.tx)} out</span> <button class="btn btn-sm" data-net-node="">Close</button>`,
+      );
+  }
+
+  // A guest that moved nothing is not "busy": a list of zeros ranks nothing.
+  const top = (data.topGuests || []).filter((g) => g.rx + g.tx > 0);
+  const topRows = top.length
+    ? top
+        .map(
+          (g) =>
+            `<tr data-live-resource="${escapeHTML(g.id)}"><td>${escapeHTML(g.name)}</td><td class="mono">${escapeHTML(t(TYPE_LABELS[g.type] || g.type))}</td><td>${escapeHTML((data.nodes || []).find((n) => n.id === g.hostId)?.name || g.hostId)}</td><td class="mono num">${rate(g.rx)}</td><td class="mono num">${rate(g.tx)}</td></tr>`,
+        )
+        .join("")
+    : '<tr><td colspan="5"><div class="empty">No guest reports network</div></td></tr>';
+
+  return (
+    card(
+      "Groups by throughput",
+      `<div class="table-wrap"><table class="table"><thead><tr><th>Group</th><th>Type</th><th class="num">Nodes</th><th class="num">RX</th><th class="num">TX</th><th></th></tr></thead><tbody>${groupRows}</tbody></table></div>`,
+      state.netGroup ? `<button class="btn btn-sm" data-net-group="">Show all hosts</button>` : "",
+    ) +
+    '<div style="height:12px"></div>' +
+    card(
+      groupName ? `<span>Hosts in</span> <span class="verbatim" data-i18n-skip>${escapeHTML(groupName)}</span>` : "Hosts by throughput",
+      `<div class="table-wrap"><table class="table"><thead><tr><th>Node</th><th class="num">RX</th><th class="num">TX</th><th></th><th>Busiest NIC</th><th class="num">Guests</th><th class="num">Host itself</th></tr></thead><tbody>${nodeRows}</tbody></table></div>${nodePage.bar}`,
+      `<span class="muted">Uplink traffic: what left or reached each machine</span>`,
+    ) +
+    detail +
+    '<div style="height:12px"></div>' +
+    card(
+      "Busiest guests",
+      `<div class="table-wrap"><table class="table"><thead><tr><th>Guest</th><th>Type</th><th>Host</th><th class="num">RX</th><th class="num">TX</th></tr></thead><tbody>${topRows}</tbody></table></div>`,
+    )
   );
 }
 
 // What runs on the nodes, with the usage each type actually reports. The
 // overview already carries a sample per resource, so this needs no extra call.
 function workloadUsage() {
+  wantProcesses();
   const metrics = new Map(
     (state.liveOverview?.cells || []).map((cell) => [cell.id, cell]),
   );
@@ -959,7 +1177,7 @@ function workloadUsage() {
       .filter((relation) => ["hosts", "runs"].includes(relation.type))
       .map((relation) => [relation.targetId, relation.sourceId]),
   );
-  return state.liveResources
+  return allResources()
     .filter((resource) => ["vm", "container", "process"].includes(resource.type))
     .map((resource) => {
       const cell = metrics.get(resource.id) || {};
@@ -1027,7 +1245,9 @@ function workloadsSection(workloads, tone, badge) {
   // outside the sampled set, which is a deliberate bound rather than
   // something broken, and saying so is the difference between "the tool is
   // not working" and "this is what it measures".
-  const note = unmeasured
+  const note = processesLoading
+    ? `<div class="page-sub" style="margin:-4px 0 10px">Loading processes…</div>`
+    : unmeasured
     ? `<div class="page-sub" style="margin:-4px 0 10px">${unmeasured} of these are not sampled: only the heaviest processes by CPU and by memory are measured each tick. Containers and VMs are always measured.</div>`
     : "";
   return (
@@ -1335,6 +1555,8 @@ function rolloutBanner() {
 
 function fleetPage() {
   let data = state.liveAgents;
+  const offline = data.filter((a) => a.status === "offline");
+  const pickedOffline = state.agentsPicked.filter((id) => offline.some((a) => a.id === id));
   const invByAgent = new Map(
     state.liveInventories.map((r) => [r.agentId, r.data || {}]),
   );
@@ -1347,23 +1569,25 @@ function fleetPage() {
       `<span class="${state.apiOnline ? "ok" : "critical"}"><i class="dot"></i>API ${state.apiOnline ? "connected" : "offline"}</span><button class="btn btn-primary" data-action="install-agent">Install agent</button><button class="btn" data-action="uninstall-agent">Uninstall agent</button>`,
     ) +
     rolloutBanner() +
-    `<div class="grid kpis">${kpi("REGISTERED", data.length || "—", "Connected to Server API")}${kpi("ONLINE", data.filter((a) => a.status === "online").length || "—", "Heartbeat within threshold", "ok")}${kpi("VMs", String(count("vm")), "Discovered guests")}${kpi("CONTAINERS", String(count("container")), "Discovered runtimes")}${kpi("PROCESSES", String(count("process")), "Observed node processes")}</div><div class="card"><div class="table-wrap"><table class="table"><thead><tr><th>Agent</th><th>Status</th><th>Version</th><th>Operating system</th><th class="num">Cores</th><th class="num">Memory</th><th>Capabilities</th><th>Last seen</th><th class="col-actions">Action</th></tr></thead><tbody>${
+    `<div class="grid kpis">${kpi("REGISTERED", data.length || "—", "Connected to Server API")}${kpi("ONLINE", data.filter((a) => a.status === "online").length || "—", "Heartbeat within threshold", "ok")}${kpi("VMs", String(count("vm")), "Discovered guests")}${kpi("CONTAINERS", String(count("container")), "Discovered runtimes")}${kpi("PROCESSES", String(count("process")), "Observed node processes")}</div>${pickedOffline.length ? `<div class="filterbar attach-bar"><span><b class="mono">${pickedOffline.length}</b> <span>offline agents selected</span></span><button class="btn btn-danger" data-action="remove-picked-agents">Remove records</button></div>` : ""}<div class="card"><div class="table-wrap"><table class="table"><thead><tr><th class="pick-col">${offline.length ? `<input type="checkbox" data-agent-pick-offline ${offline.length && offline.every((x) => state.agentsPicked.includes(x.id)) ? "checked" : ""} title="Select every offline agent" aria-label="Select every offline agent">` : ""}</th><th>Agent</th><th>Status</th><th>Version</th><th>Operating system</th><th class="num">Cores</th><th class="num">Memory</th><th>Capabilities</th><th>Last seen</th><th class="col-actions">Action</th></tr></thead><tbody>${
       data.length
         ? data
             .map((a) => {
               const inv = invByAgent.get(a.id) || {};
-              return `<tr data-live-agent="${a.id}"><td><div class="resource"><span class="resource-icon">AG</span>${escapeHTML(a.hostname)}</div></td><td class="${a.status === "online" ? "ok" : "unknown"}"><i class="dot"></i>${a.status}</td><td class="mono">${a.version}</td><td>${a.labels?.os || inv.os || "—"}</td><td class="mono num">${inv.cpuCount ? `${inv.cpuCount} cores` : "—"}</td><td class="mono num">${inv.memoryBytes ? formatBytes(inv.memoryBytes) : "—"}</td><td>${a.capabilities.join(", ")}</td><td class="mono muted">${new Date(a.lastSeenAt).toLocaleTimeString()}</td><td>${a.status === "offline" ? `<button class="btn btn-sm btn-danger" data-action="delete-agent" data-target-name="${escapeHTML(a.hostname || "")}" data-agent-id="${a.id}">Remove record</button>` : "—"}</td></tr>`;
+              return `<tr data-live-agent="${a.id}"><td class="pick-col">${a.status === "offline" ? `<input type="checkbox" data-agent-pick="${escapeHTML(a.id)}" ${state.agentsPicked.includes(a.id) ? "checked" : ""} aria-label="Select">` : ""}</td><td><div class="resource"><span class="resource-icon">AG</span>${escapeHTML(a.hostname)}</div></td><td class="${a.status === "online" ? "ok" : "unknown"}"><i class="dot"></i>${a.status}</td><td class="mono">${a.version}</td><td>${a.labels?.os || inv.os || "—"}</td><td class="mono num">${inv.cpuCount ? `${inv.cpuCount} cores` : "—"}</td><td class="mono num">${inv.memoryBytes ? formatBytes(inv.memoryBytes) : "—"}</td><td>${a.capabilities.join(", ")}</td><td class="mono muted">${new Date(a.lastSeenAt).toLocaleTimeString()}</td><td>${a.status === "offline" ? `<button class="btn btn-sm btn-danger" data-action="delete-agent" data-target-name="${escapeHTML(a.hostname || "")}" data-agent-id="${a.id}">Remove record</button>` : "—"}</td></tr>`;
             })
             .join("")
-        : `<tr><td colspan="9"><div class="empty">${state.apiOnline ? "No agents registered" : "Server API is unavailable"}</div></td></tr>`
+        : `<tr><td colspan="10"><div class="empty">${state.apiOnline ? "No agents registered" : "Server API is unavailable"}</div></td></tr>`
     }</tbody></table></div></div>`
   );
 }
 
 function agentInventoryPage() {
-  let report = state.liveInventories.find(
-      (x) => x.agentId === state.selectedAgentId,
-    ),
+  wantInventory(state.selectedAgentId);
+  const detail = state.inventoryDetail;
+  let report =
+      (detail?.agentId === state.selectedAgentId && detail.report) ||
+      state.liveInventories.find((x) => x.agentId === state.selectedAgentId),
     agent = state.liveAgents.find((x) => x.id === state.selectedAgentId);
   if (!report)
     return (
@@ -1577,10 +1801,63 @@ function operationsPage() {
     pageHead(
       "Task history",
       "Approved operations executed through managed agents",
-      `<button class="btn" data-action="refresh-data">Refresh</button><button class="btn btn-primary" data-action="create-operation">+ Run diagnostic</button>`,
+      `<button class="btn" data-action="refresh-data">Refresh</button><button class="btn" data-action="create-batch">+ New batch…</button><button class="btn btn-primary" data-action="create-operation">+ Run diagnostic</button>`,
     ) +
+    batchCards() +
     `<div class="grid kpis">${tile("all", "ALL TASKS", String(all.length), "Every request", count("failed") ? "" : "calm")}${tile("running", "RUNNING", String(count("running")), "Executing now", "info")}${tile("awaiting_approval", "AWAITING APPROVAL", String(count("awaiting_approval")), "Blocked on review", "warn")}${tile("failed", "FAILED", String(count("failed")), "Needs attention", count("failed") ? "critical" : "calm")}</div><div class="filterbar"><input id="op-filter" placeholder="Filter by task, target, requester, or reason…" value="${escapeHTML(state.opQuery || "")}">${status === "all" && !query ? "" : `<span class="mono muted">${data.length} of ${all.length}</span>`}</div><div class="card"><div class="table-wrap"><table class="table"><thead><tr><th>Task</th><th>Status</th><th>Target</th><th>Requested by</th><th>Updated</th><th>Actions</th></tr></thead><tbody>${data.length ? slice.map((o) => `<tr data-action="view-operation" data-operation-id="${escapeHTML(o.id)}"><td><div class="resource"><span class="resource-icon">OP</span><div>${escapeHTML(o.type)}<div class="muted line-clip">${escapeHTML(o.reason || o.id)}</div></div></div></td><td class="${statusTone(o.status)}"><i class="dot"></i>${statusText(o.status)}</td><td>${o.targetIds.map((id) => `<button class="link mono" data-live-resource="${escapeHTML(id)}">${escapeHTML(id)}</button>`).join(", ")}</td><td>${escapeHTML(o.requestedBy)}</td><td class="mono muted">${formatWhen(o.updatedAt)}</td><td>${o.status === "awaiting_approval" ? `<button class="btn btn-sm btn-primary" data-action="approve-operation" data-operation-id="${escapeHTML(o.id)}">Approve</button>` : `<button class="btn btn-sm" data-action="view-operation" data-operation-id="${escapeHTML(o.id)}">View</button>`}</td></tr>`).join("") : `<tr><td colspan="6"><div class="empty">${all.length ? "No task matches this filter" : "No operations requested"}</div></td></tr>`}</tbody></table></div>${bar}</div>`
   );
+}
+
+const BATCH_TONES = {
+  running: "info",
+  awaiting_approval: "warn",
+  succeeded: "ok",
+  partial: "warn",
+  halted: "critical",
+  aborted: "unknown",
+};
+
+// Batches still running, or finished in the last day: the ones an operator is
+// watching. Older ones stay in the operation list, one row per host.
+function batchCards() {
+  const recent = state.liveBatches.filter(
+    (b) => !b.finishedAt || Date.now() - Date.parse(b.finishedAt) < 86400000,
+  );
+  if (!recent.length) return "";
+  const names = new Map(state.liveResources.map((r) => [r.id, r.name]));
+  return recent
+    .map((b) => {
+      const p = batchProgress(b);
+      const failures = (b.targets || []).filter((x) => x.status === "failed");
+      const actions = `${b.status === "awaiting_approval" ? `<button class="btn btn-sm btn-primary" data-action="approve-batch" data-batch-id="${escapeHTML(b.id)}">Approve</button>` : ""}${!b.finishedAt && ["running", "awaiting_approval"].includes(b.status) ? `<button class="btn btn-sm btn-danger" data-action="abort-batch" data-batch-id="${escapeHTML(b.id)}" data-target-name="${escapeHTML(b.reason || b.id)}">Abort</button>` : ""}`;
+      const failureRows = failures.length
+        ? `<div class="table-wrap"><table class="table"><thead><tr><th>Failed host</th><th>Error</th></tr></thead><tbody>${failures
+            .slice(0, 10)
+            .map((x) => `<tr><td>${escapeHTML(names.get(x.resourceId) || x.resourceId)}</td><td class="mono muted">${escapeHTML(x.error || "—")}</td></tr>`)
+            .join("")}</tbody></table></div>${failures.length > 10 ? `<div class="muted">${escapeHTML(`+ ${failures.length - 10} more`)}</div>` : ""}`
+        : "";
+      return card(
+        `${escapeHTML(b.type)} · ${escapeHTML(b.reason || "")}`,
+        `<div class="card-body"><div class="batch-meta"><span class="status-pill ${BATCH_TONES[b.status] || ""}">${escapeHTML(b.status)}</span> <span class="mono muted">${escapeHTML(`${b.batchSize} at a time · stop after ${b.maxFailures} failures · by ${b.requestedBy}`)}</span></div><div class="batch-bar" title="${p.percent}%"><span class="ok" style="width:${(p.succeeded / Math.max(1, p.total)) * 100}%"></span><span class="critical" style="width:${(p.failed / Math.max(1, p.total)) * 100}%"></span><span class="info" style="width:${(p.inFlight / Math.max(1, p.total)) * 100}%"></span></div><div class="mono muted">${escapeHTML(`${p.succeeded} succeeded · ${p.failed} failed · ${p.inFlight} dispatched · ${p.queued} queued · ${p.canceled} canceled · ${p.total} hosts`)}</div>${failureRows}</div>`,
+        actions,
+      );
+    })
+    .join("");
+}
+
+// The nodes a batch form currently names: a group's agent-managed members,
+// or every connected node, optionally only those reporting now.
+function batchTargets() {
+  const group = $("#batch-group")?.value || "";
+  const onlineOnly = $("#batch-online")?.checked ?? true;
+  const members = group
+    ? new Set(state.liveMemberships.filter((m) => m.groupId === group).map((m) => m.resourceId))
+    : null;
+  return state.liveAgents
+    .filter((agent) => agent.nodeId && (!onlineOnly || agent.status === "online"))
+    .map((agent) => agent.nodeId)
+    .filter((id) => !members || members.has(id))
+    .slice(0, 500);
 }
 
 function incidentsPage() {
@@ -1660,7 +1937,7 @@ function alertRulesPage() {
       "Manage metric thresholds, duration, severity, and hierarchy scope",
       `<button class="btn" data-action="silence">+ Silence window</button><button class="btn btn-primary" data-action="create-alert-rule">+ New rule</button>`,
     ) +
-    `<div class="card"><div class="table-wrap"><table class="table"><thead><tr><th>Rule</th><th>Condition</th><th>Duration</th><th>Severity</th><th>Scope</th><th>Status</th><th>Actions</th></tr></thead><tbody>${data.length ? data.map((r) => `<tr><td><div class="resource"><span class="resource-icon">AR</span>${escapeHTML(r.name)}</div></td><td><span>${metricLabel(r.metric)}</span> <span class="mono">${escapeHTML(r.operator)} ${r.threshold}${["cpu", "memory", "disk"].includes(r.metric) ? "%" : "/s"}</span></td><td>${r.duration}</td><td class="${r.severity === "critical" ? "critical" : "warn"}">${r.severity}</td><td><span class="scope-badge">${r.scopePath || "*"}</span>${Object.entries(r.selector || {}).map(([k, v]) => `<span class="scope-badge">${escapeHTML(`${k}=${v}`)}</span>`).join("")}</td><td class="${r.enabled ? "ok" : "unknown"}"><i class="dot"></i>${r.enabled ? "Enabled" : "Disabled"}</td><td><button class="btn btn-sm" data-action="edit-alert-rule" data-rule-id="${r.id}">Edit</button> <button class="btn btn-sm btn-danger" data-action="delete-alert-rule" data-target-name="${escapeHTML(r.name || "")}" data-rule-id="${r.id}">Delete</button></td></tr>`).join("") : `<tr><td colspan="7"><div class="empty">No alert rules configured</div></td></tr>`}</tbody></table></div></div><div style="height:12px"></div>${card("Silence windows", `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Scope</th><th>Selector</th><th>Window</th><th>Status</th><th>Actions</th></tr></thead><tbody>${silences.length ? silences.map((s) => `<tr><td>${escapeHTML(s.name)}</td><td class="mono">${escapeHTML(s.scopePath || "*")}</td><td class="mono">${escapeHTML(Object.entries(s.selector || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "*")}</td><td>${new Date(s.startsAt).toLocaleString()}<br><span class="muted">to ${new Date(s.endsAt).toLocaleString()}</span></td><td><span class="status-pill ${now >= Date.parse(s.startsAt) && now < Date.parse(s.endsAt) ? "ok" : "unknown"}">${now < Date.parse(s.startsAt) ? "Scheduled" : now < Date.parse(s.endsAt) ? "Active" : "Expired"}</span></td><td><button class="btn btn-sm" data-action="edit-alert-silence" data-silence-id="${s.id}">Edit</button> <button class="btn btn-sm btn-danger" data-action="delete-alert-silence" data-target-name="${escapeHTML(s.name || "")}" data-silence-id="${s.id}">Delete</button></td></tr>`).join("") : '<tr><td colspan="6"><div class="empty">No silence windows</div></td></tr>'}</tbody></table></div>`)}`
+    `<div class="card"><div class="table-wrap"><table class="table"><thead><tr><th>Rule</th><th>Condition</th><th>Duration</th><th>Severity</th><th>Scope</th><th>Status</th><th>Actions</th></tr></thead><tbody>${data.length ? data.map((r) => `<tr><td><div class="resource"><span class="resource-icon">AR</span>${escapeHTML(r.name)}</div></td><td><span>${metricLabel(r.metric)}</span> <span class="mono">${escapeHTML(r.operator)} ${r.threshold}${["cpu", "memory", "disk"].includes(r.metric) ? "%" : "/s"}</span></td><td>${r.duration}</td><td class="${r.severity === "critical" ? "critical" : "warn"}">${r.severity}</td><td><span class="scope-badge">${r.scopePath || "*"}</span>${Object.entries(r.selector || {}).map(([k, v]) => `<span class="scope-badge">${escapeHTML(`${k}=${v}`)}</span>`).join("")}</td><td class="${r.enabled ? "ok" : "unknown"}"><i class="dot"></i>${r.enabled ? "Enabled" : "Disabled"}</td><td><button class="btn btn-sm" data-action="edit-alert-rule" data-rule-id="${r.id}">Edit</button> <button class="btn btn-sm btn-danger" data-action="delete-alert-rule" data-target-name="${escapeHTML(r.name || "")}" data-rule-id="${r.id}">Delete</button></td></tr>`).join("") : `<tr><td colspan="7"><div class="empty">No alert rules configured</div></td></tr>`}</tbody></table></div></div><div style="height:12px"></div>${card("Silence windows", `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Scope</th><th>Selector</th><th>Window</th><th>Status</th><th>Actions</th></tr></thead><tbody>${silences.length ? silences.map((s) => `<tr><td>${escapeHTML(s.name)}</td><td class="mono">${escapeHTML(s.scopePath || "*")}${(s.resourceIds || []).length ? `<div class="muted" title="${escapeHTML(s.resourceIds.map(resourceName).join(", "))}">${escapeHTML(silenceTargetLabel(s.resourceIds))}</div>` : ""}</td><td class="mono">${escapeHTML(Object.entries(s.selector || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "*")}</td><td>${new Date(s.startsAt).toLocaleString()}<br><span class="muted">to ${new Date(s.endsAt).toLocaleString()}</span></td><td><span class="status-pill ${now >= Date.parse(s.startsAt) && now < Date.parse(s.endsAt) ? "ok" : "unknown"}">${now < Date.parse(s.startsAt) ? "Scheduled" : now < Date.parse(s.endsAt) ? "Active" : "Expired"}</span></td><td><button class="btn btn-sm" data-action="edit-alert-silence" data-silence-id="${s.id}">Edit</button> <button class="btn btn-sm btn-danger" data-action="delete-alert-silence" data-target-name="${escapeHTML(s.name || "")}" data-silence-id="${s.id}">Delete</button></td></tr>`).join("") : '<tr><td colspan="6"><div class="empty">No silence windows</div></td></tr>'}</tbody></table></div>`)}`
   );
 }
 
@@ -2428,7 +2705,7 @@ async function applyLocation() {
   }
   if (section === "resources" && id) {
     try {
-      const resource = await api(`/api/v1/resources/${encodeURIComponent(id)}`);
+      const resource = aliased(await api(`/api/v1/resources/${encodeURIComponent(id)}`));
       state.selectedResourceId = id;
       state.selectedResource = resource;
       state.detailTab = tab || "overview";
@@ -3025,24 +3302,28 @@ function toast(title, detail) {
 }
 function resourceFields(resource = {}) {
   let types = ["node", "hypervisor", "vm", "container", "process"],
-    health = ["healthy", "warning", "critical", "unknown", "maintenance"];
-  return `<div class="form-row"><label>NAME</label><input id="resource-name" value="${escapeHTML(resource.name || "")}" placeholder="e.g. legacy-node-01"></div><div class="form-row"><label>TYPE</label><select id="resource-type">${types.map((value) => `<option value="${value}" ${resource.type === value ? "selected" : ""}>${value}</option>`).join("")}</select></div><div class="form-row"><label>HEALTH</label><select id="resource-health">${health.map((value) => `<option value="${value}" ${resource.health === value ? "selected" : ""}>${value}</option>`).join("")}</select></div><div class="form-row"><label>TAGS</label><input id="resource-tags" value="${Object.entries(
+    health = ["healthy", "warning", "critical", "unknown", "maintenance"],
+    // An agent describes its own resources; the alias and tags are all an
+    // operator sets on them.
+    locked = resource.agentId ? "disabled" : "";
+  return `<div class="form-row"><label>NAME</label><input id="resource-name" value="${escapeHTML(resource.reportedName || resource.name || "")}" placeholder="e.g. legacy-node-01" ${locked}></div><div class="form-row"><label>ALIAS</label><input id="resource-alias" value="${escapeHTML(resource.alias || "")}" placeholder="e.g. Billing DB"><div class="field-hint">Shown in place of the name across the console. Agents never change it; leave empty to show the name.</div></div><div class="form-row"><label>TYPE</label><select id="resource-type" ${locked}>${types.map((value) => `<option value="${value}" ${resource.type === value ? "selected" : ""}>${value}</option>`).join("")}</select></div><div class="form-row"><label>HEALTH</label><select id="resource-health" ${locked}>${health.map((value) => `<option value="${value}" ${resource.health === value ? "selected" : ""}>${value}</option>`).join("")}</select></div><div class="form-row"><label>TAGS</label><input id="resource-tags" value="${Object.entries(
     resource.tags || {},
   )
     .map(([key, value]) => `${key}=${value}`)
     .join(
       ", ",
-    )}" placeholder="environment=production, owner=platform"></div><div class="form-row"><label>ATTRIBUTES</label><input id="resource-attributes" value="${Object.entries(
+    )}" placeholder="environment=production, owner=platform"></div><div class="form-row"><label>ATTRIBUTES</label><input id="resource-attributes" ${locked} value="${Object.entries(
     resource.attributes || {},
   )
     .map(([key, value]) => `${key}=${value}`)
     .join(
       ", ",
-    )}" placeholder="ip=10.0.0.10, os=linux"></div>${resource.agentId ? '<div class="warning-box">Agent ownership and identity cannot be changed manually.</div>' : ""}`;
+    )}" placeholder="ip=10.0.0.10, os=linux"></div>${resource.agentId ? '<div class="warning-box">This resource is described by its agent. Only the alias and tags can be changed here.</div>' : ""}`;
 }
 function resourcePayload() {
   return {
     name: $("#resource-name").value,
+    alias: $("#resource-alias").value.trim(),
     type: $("#resource-type").value,
     health: $("#resource-health").value,
     tags: keyValues($("#resource-tags").value),
@@ -3084,8 +3365,8 @@ const METRIC_UNITS = {
   cpu: { unit: "%", max: 100, hint: "Share of all cores, averaged over the sample." },
   memory: { unit: "%", max: 100, hint: "Share of installed memory in use." },
   disk: { unit: "%", max: 100, hint: "Share of the root filesystem in use." },
-  network_rx_rate: { unit: "rate", hint: "Inbound throughput on the node's interfaces." },
-  network_tx_rate: { unit: "rate", hint: "Outbound throughput on the node's interfaces." },
+  network_rx_rate: { unit: "rate", hint: "Inbound throughput on the node's physical NICs." },
+  network_tx_rate: { unit: "rate", hint: "Outbound throughput on the node's physical NICs." },
   // Counters, not shares. They only rise, so a threshold is a count since the
   // container started rather than a level it sits at, and the hint says so:
   // "> 0" means it has happened at all.
@@ -3444,7 +3725,76 @@ function contextTable(rows) {
 }
 
 function resourceName(id) {
-  return state.liveResources.find((r) => r.id === id)?.name || id;
+  return findResource(id)?.name || id;
+}
+
+// Lookups by ID over whatever is loaded, rebuilt only when a list is replaced.
+// Pages call these once per row, and a scan per row over the fleet is what
+// made long tables slow.
+let lookup = {};
+function lookups() {
+  const { liveResources, liveProcesses, liveRelations } = state;
+  if (
+    lookup.resources !== liveResources ||
+    lookup.processes !== liveProcesses ||
+    lookup.relations !== liveRelations
+  ) {
+    const byId = new Map();
+    const machineOfAgent = new Map();
+    for (const resource of liveResources) {
+      byId.set(resource.id, resource);
+      if (resource.agentId && ["node", "hypervisor"].includes(resource.type))
+        machineOfAgent.set(resource.agentId, resource);
+    }
+    for (const resource of liveProcesses) byId.set(resource.id, resource);
+    const parentOf = new Map();
+    for (const relation of liveRelations)
+      if (["hosts", "runs"].includes(relation.type))
+        parentOf.set(relation.targetId, relation.sourceId);
+    lookup = {
+      resources: liveResources,
+      processes: liveProcesses,
+      relations: liveRelations,
+      byId,
+      machineOfAgent,
+      parentOf,
+    };
+  }
+  return lookup;
+}
+
+// A resource is drawn under its alias when it has one. The reported name stays
+// beside it, for the line under the name and for the edit form.
+function aliased(resource) {
+  return resource?.alias
+    ? { ...resource, name: resource.alias, reportedName: resource.name }
+    : resource;
+}
+function aliasedItems(result) {
+  return { ...result, items: (result?.items || []).map(aliased) };
+}
+
+function findResource(id) {
+  return (
+    lookups().byId.get(id) ||
+    state.liveFilteredResources.find((r) => r.id === id) ||
+    (state.selectedResource?.id === id ? state.selectedResource : undefined)
+  );
+}
+
+// Machines and their workloads, plus the processes when they have been loaded.
+function allResources() {
+  return state.liveProcesses.length
+    ? state.liveResources.concat(state.liveProcesses)
+    : state.liveResources;
+}
+
+// The whole fleet, processes fetched now if they are not already loaded.
+async function everyResource() {
+  const processes = await apiCollection("/api/v1/resources?type=process", 1000)
+    .then((result) => aliasedItems(result).items)
+    .catch(() => state.liveProcesses);
+  return state.liveResources.concat(processes);
 }
 
 // Display names for resource types. Capitalised so the language patterns that
@@ -3460,13 +3810,15 @@ const TYPE_LABELS = {
 };
 
 // The node a workload runs on, from the structural relations.
-function hostResource(resourceID) {
-  const relation = state.liveRelations.find(
-    (r) => r.targetId === resourceID && ["hosts", "runs"].includes(r.type),
-  );
-  return relation
-    ? state.liveResources.find((r) => r.id === relation.sourceId)
-    : undefined;
+// Where a workload runs. Process links are not loaded with the rest, since
+// there is one per process; a process runs on the machine its agent reports.
+function hostResource(resourceID, resource = findResource(resourceID)) {
+  const { parentOf, byId, machineOfAgent } = lookups();
+  const parent = parentOf.get(resourceID);
+  if (parent) return byId.get(parent);
+  if (resource?.type === "process" && resource.agentId)
+    return machineOfAgent.get(resource.agentId);
+  return undefined;
 }
 
 function hostOf(resourceID) {
@@ -3488,6 +3840,12 @@ function addressOf(resource) {
 // workload by the host and the pid or container id it holds there.
 function resourceIdentity(resource) {
   if (!resource) return "";
+  // Under an alias, the name the agent reports is what tells the row apart.
+  const identity = machineIdentity(resource);
+  return resource.reportedName ? `${resource.reportedName} · ${identity}` : identity;
+}
+
+function machineIdentity(resource) {
   const attributes = resource.attributes || {};
   if (["node", "hypervisor"].includes(resource.type))
     return attributes.address || attributes.hostname || resource.id;
@@ -3637,6 +3995,27 @@ function alertSilenceFields(silence = {}) {
       .join(", ");
   return `<div class="form-row"><label>NAME</label><input id="silence-name" value="${escapeHTML(silence.name || "")}" placeholder="Planned rack maintenance"></div>${scopeField("silence-scope", silence.scopePath || state.scopePath)}${tagSelectorField("silence-selector", silence.selector)}<div class="form-row"><label>START</label><input id="silence-start" type="datetime-local" value="${localDateTime(startsAt)}"></div><div class="form-row"><label>END</label><input id="silence-end" type="datetime-local" value="${localDateTime(endsAt)}"></div><div class="warning-box">Matching active alerts become silenced. New matching alerts are suppressed during this window.</div>`;
 }
+// "web-1", "web-1 + 3 more": what a silence names, short enough for a cell.
+function silenceTargetLabel(ids) {
+  const names = ids.map(resourceName);
+  return names.length > 1 ? `${names[0]} + ${names.length - 1} more` : names[0] || "";
+}
+
+// The window a resource's maintenance opens. Workloads are its direct VMs
+// and containers: rebooting a host takes them down with it, and their alerts
+// are the same outage seen from inside.
+function maintenanceFields(resource) {
+  const workloads = maintenanceWorkloads(resource.id);
+  return `<div class="form-row"><label>REASON</label><input id="maint-name" value="${escapeHTML(`Maintenance: ${resource.name || resource.id}`)}"></div><div class="form-row"><label>DURATION</label><select id="maint-hours">${[1, 4, 8, 24].map((h) => `<option value="${h}" ${h === 4 ? "selected" : ""}>${h === 1 ? "1 hour" : `${h} hours`}</option>`).join("")}</select></div>${workloads.length ? `<div class="form-row"><label class="check-row"><input type="checkbox" id="maint-workloads" checked> Include ${workloads.length} workloads on this host</label></div>` : ""}<div class="warning-box">Alerts on the covered resources are silenced and they show as in maintenance until the window ends.</div>`;
+}
+
+function maintenanceWorkloads(resourceId) {
+  const byId = new Map(state.liveResources.map((r) => [r.id, r]));
+  return (state.liveRelations || [])
+    .filter((x) => x.sourceId === resourceId && ["vm", "container"].includes(byId.get(x.targetId)?.type))
+    .map((x) => x.targetId);
+}
+
 function alertSilencePayload(silence = {}) {
   return {
     ...silence,
@@ -4011,7 +4390,7 @@ async function action(a, el) {
     // moments ago is exactly what someone is here to attach.
     let known = state.liveResources;
     try {
-      known = (await api("/api/v1/resources?limit=1000")).items || known;
+      known = aliasedItems(await api("/api/v1/resources?limit=1000")).items;
     } catch {}
     const attached = new Set(
       state.liveRelations
@@ -4087,19 +4466,20 @@ async function action(a, el) {
       { help: "resource" },
     );
   else if (a === "edit-resource") {
-    let resource = state.liveResources.find(
-      (item) => item.id === el.dataset.resourceId,
-    );
+    let resource = findResource(el.dataset.resourceId);
     modal(
       `Edit resource · ${escapeHTML(resource.name)}`,
       resourceFields(resource),
       "Save",
       false,
       async () => {
-        await api("/api/v1/resources/" + resource.id, {
+        const updated = await api("/api/v1/resources/" + resource.id, {
           method: "PUT",
           body: JSON.stringify(resourcePayload()),
         });
+        // The open detail page holds its own copy.
+        if (state.selectedResource?.id === resource.id)
+          state.selectedResource = aliased(updated);
         await hydrate();
       },
       { help: "resource" },
@@ -4564,7 +4944,59 @@ async function action(a, el) {
       },
       { help: "operation" },
     );
-  } else if (a === "edit-incident") {
+  } else if (a === "create-batch") {
+    const services = [
+      ...new Set(state.liveInventories.flatMap((report) => (report.data?.services || []).map((service) => service.name))),
+    ].sort();
+    const nodes = state.liveAgents.filter((x) => x.nodeId);
+    const groups = state.liveGroups;
+    modal(
+      "New batch operation",
+      `<div class="form-row"><label>OPERATION</label><select id="batch-type"><option value="inventory.refresh">Refresh inventory</option><option value="service.status">Check service status</option><option value="service.restart">Restart service</option></select></div>${selectField("batch-service", "SERVICE", services, "", { custom: true, skipI18n: true, hint: "Only used by the service operations." })}<div class="form-row"><label>TARGETS</label><select id="batch-group"><option value="">Every connected node (${nodes.length})</option>${groups.map((g) => `<option value="${escapeHTML(g.id)}">${escapeHTML(g.path || g.name)}</option>`).join("")}</select></div><div class="form-row"><label>ONLINE ONLY</label><label class="check-row"><input type="checkbox" id="batch-online" checked> Skip agents that are offline now</label></div><div class="form-row"><label>BATCH SIZE</label><input id="batch-size" type="number" min="1" max="100" value="10"></div><div class="form-row"><label>STOP AFTER FAILURES</label><input id="batch-failures" type="number" min="0" value="0"></div><div class="form-row"><label>REASON</label><textarea id="batch-reason" placeholder="Change ticket or incident"></textarea></div><div id="batch-preview" class="muted"></div><div class="warning-box">Hosts run in waves of the batch size. Once more hosts fail than the limit allows, the rest are canceled. Service restart needs one independent approval for the whole batch.</div>`,
+      "Create batch",
+      false,
+      async () => {
+        const type = $("#batch-type").value;
+        await api("/api/v1/operation-batches", {
+          method: "POST",
+          body: JSON.stringify({
+            type,
+            parameters: type.startsWith("service.") ? { service: $("#batch-service").value } : {},
+            targetIds: batchTargets(),
+            batchSize: Number($("#batch-size").value),
+            maxFailures: Number($("#batch-failures").value),
+            reason: $("#batch-reason").value || "Batch operation",
+          }),
+        });
+        state.page = "jobs";
+        await hydrate();
+      },
+      { help: "operation" },
+    );
+    const preview = () => {
+      const box = $("#batch-preview");
+      if (box) box.textContent = t(`${batchTargets().length} hosts will run this`);
+    };
+    for (const id of ["#batch-group", "#batch-online"]) {
+      const field = $(id);
+      if (field) field.onchange = preview;
+    }
+    preview();
+  } else if (a === "approve-batch") {
+    await api(`/api/v1/operation-batches/${encodeURIComponent(el.dataset.batchId)}/approve`, { method: "POST" });
+    await hydrate();
+  } else if (a === "abort-batch")
+    modal(
+      "Abort batch",
+      confirmTarget(el, "Hosts that have not started are canceled. Hosts already running finish what they were given."),
+      "Abort",
+      true,
+      async () => {
+        await api(`/api/v1/operation-batches/${encodeURIComponent(el.dataset.batchId)}/abort`, { method: "POST" });
+        await hydrate();
+      },
+    );
+  else if (a === "edit-incident") {
     const incident = state.liveIncidents.find(
       (x) => x.id === state.selectedIncidentId,
     );
@@ -4707,6 +5139,68 @@ async function action(a, el) {
         await api("/api/v1/alert-silences/" + silence.id, {
           method: "PUT",
           body: JSON.stringify(alertSilencePayload(silence)),
+        });
+        await hydrate();
+      },
+      { help: "silence" },
+    );
+  } else if (a === "resource-maintenance") {
+    const resource = state.liveResources.find((r) => r.id === el.dataset.resourceId) || { id: el.dataset.resourceId };
+    modal(
+      "Enter maintenance",
+      maintenanceFields(resource),
+      "Start maintenance",
+      false,
+      async () => {
+        const ids = [resource.id, ...($("#maint-workloads")?.checked ? maintenanceWorkloads(resource.id) : [])];
+        await api("/api/v1/alert-silences", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("#maint-name").value,
+            resourceIds: [...new Set(ids)].slice(0, 500),
+            ...windowFrom(Date.now(), Number($("#maint-hours").value)),
+          }),
+        });
+        await hydrate();
+        await refreshSelectedResource();
+      },
+      { help: "silence" },
+    );
+  } else if (a === "end-maintenance") {
+    const windows = maintenanceWindows(state.liveAlertSilences, el.dataset.resourceId);
+    modal(
+      "End maintenance",
+      confirmTarget(el, `Ends ${windows.length === 1 ? "the window" : `${windows.length} windows`} naming this resource now. Its alert rules resume evaluation.`),
+      "End maintenance",
+      false,
+      async () => {
+        const now = new Date().toISOString();
+        for (const silence of windows)
+          await api("/api/v1/alert-silences/" + silence.id, {
+            method: "PUT",
+            body: JSON.stringify({ ...silence, endsAt: now }),
+          });
+        await hydrate();
+        await refreshSelectedResource();
+      },
+    );
+  } else if (a === "silence-alert") {
+    const alert = state.liveAlerts.find((item) => item.id === el.dataset.alertId);
+    if (!alert) return;
+    const preset = {
+      name: ["Silence:", alert.name, "on", resourceName(alert.resourceId)].join(" "),
+      resourceIds: [alert.resourceId],
+      ...windowFrom(Date.now(), 1),
+    };
+    modal(
+      "Silence alert",
+      `<div class="form-row"><label>RESOURCE</label><div class="mono">${escapeHTML(resourceName(alert.resourceId))}</div></div>${alertSilenceFields(preset)}`,
+      "Create silence",
+      false,
+      async () => {
+        await api("/api/v1/alert-silences", {
+          method: "POST",
+          body: JSON.stringify(alertSilencePayload({ resourceIds: preset.resourceIds })),
         });
         await hydrate();
       },
@@ -5167,7 +5661,7 @@ async function action(a, el) {
       existingIDs = new Set(existing.map((m) => m.resourceId));
     let current = existing
       .map((m) => {
-        let resource = state.liveResources.find((r) => r.id === m.resourceId);
+        let resource = findResource(m.resourceId);
         return `<div class="relation-node"><span class="resource-icon">${escapeHTML(String(resource?.type || "rs").slice(0, 2).toUpperCase())}</span><div><b>${escapeHTML(resource?.name || m.resourceId)}</b><div class="muted mono" data-i18n-skip>${escapeHTML(resource ? `${t(TYPE_LABELS[resource.type] || resource.type)} · ${resourceIdentity(resource)}` : m.resourceId)}</div></div>${m.id.startsWith("dynamic-") ? '<span class="scope-badge">dynamic</span>' : `<button class="btn btn-sm btn-danger" data-remove-membership="${m.id}">Remove</button>`}</div>`;
       })
       .join("");
@@ -5259,12 +5753,89 @@ async function action(a, el) {
         await hydrate();
       },
     );
-  else if (a === "export") {
+  else if (a === "clear-resource-picks") {
+    state.resourcesPicked = [];
+    render();
+  } else if (a === "pick-all-resources") {
+    const { items } = await apiCollection("/api/v1/resources?" + resourceFilterParams().toString());
+    state.resourcesPicked = items.map((r) => r.id);
+    render();
+  } else if (a === "bulk-set-tag")
+    modal(
+      "Set tag",
+      `<div class="form-row"><label>KEY</label><input id="bulk-tag-key" placeholder="env"></div><div class="form-row"><label>VALUE</label><input id="bulk-tag-value" placeholder="prod"></div><div class="warning-box">${escapeHTML(`Applies to ${state.resourcesPicked.length} resources. A key the agent reports as a label is set again on its next heartbeat.`)}</div>`,
+      "Set tag",
+      false,
+      async () => {
+        const key = $("#bulk-tag-key").value.trim();
+        await bulkResources({ setTags: { [key]: $("#bulk-tag-value").value.trim() } });
+      },
+    );
+  else if (a === "bulk-remove-tag") {
+    const keys = [...new Set(state.liveResources.filter((r) => state.resourcesPicked.includes(r.id)).flatMap((r) => Object.keys(r.tags || {})))].sort();
+    modal(
+      "Remove tag",
+      `<div class="form-row"><label>KEY</label><select id="bulk-tag-remove">${keys.map((k) => `<option value="${escapeHTML(k)}">${escapeHTML(k)}</option>`).join("")}</select></div>${keys.length ? "" : '<div class="empty">The selected resources carry no tags</div>'}`,
+      "Remove tag",
+      true,
+      async () => {
+        const key = $("#bulk-tag-remove")?.value;
+        if (key) await bulkResources({ removeTags: [key] });
+      },
+    );
+  } else if (a === "bulk-add-group") {
+    const groups = state.liveGroups.filter((g) => g.mode !== "dynamic");
+    modal(
+      "Add to group",
+      `<div class="form-row"><label>GROUP</label><select id="bulk-group">${groups.map((g) => `<option value="${escapeHTML(g.id)}">${escapeHTML(g.path || g.name)}</option>`).join("")}</select></div>${groups.length ? "" : '<div class="empty">No static groups; dynamic groups follow their selector</div>'}`,
+      "Add",
+      false,
+      async () => {
+        const group = $("#bulk-group")?.value;
+        if (group) await bulkResources({ addToGroupId: group });
+      },
+    );
+  } else if (a === "bulk-delete-resources") {
+    const byId = new Map(state.liveResources.map((r) => [r.id, r]));
+    const manual = state.resourcesPicked.filter((id) => byId.has(id) && !byId.get(id).agentId);
+    const owned = state.resourcesPicked.length - manual.length;
+    modal(
+      "Delete resources",
+      `<p>${escapeHTML(`Deletes ${manual.length} manually added resources.`)}</p>${owned ? `<div class="warning-box">${escapeHTML(`${owned} agent-discovered resources are skipped; remove their agent instead.`)}</div>` : ""}`,
+      "Delete",
+      true,
+      async () => {
+        const { done, failed } = await settleEach(manual, (id) =>
+          api("/api/v1/resources/" + encodeURIComponent(id), { method: "DELETE" }),
+        );
+        state.resourcesPicked = state.resourcesPicked.filter((id) => !done.includes(id));
+        await hydrate();
+        await loadResources(state.query, true);
+        toast("Resources deleted", bulkOutcome(done.length, failed));
+      },
+    );
+  } else if (a === "remove-picked-agents") {
+    const ids = state.agentsPicked.filter((id) => state.liveAgents.some((x) => x.id === id && x.status === "offline"));
+    modal(
+      "Remove agent records",
+      `<p>${escapeHTML(`Removes ${ids.length} offline agent records with their resources and metrics. A host that comes back has to enrol again.`)}</p>`,
+      "Remove",
+      true,
+      async () => {
+        const { done, failed } = await settleEach(ids, (id) =>
+          api("/api/v1/agents/" + encodeURIComponent(id), { method: "DELETE" }),
+        );
+        state.agentsPicked = state.agentsPicked.filter((id) => !done.includes(id));
+        await hydrate();
+        toast("Agent records removed", bulkOutcome(done.length, failed));
+      },
+    );
+  } else if (a === "export") {
     let auditExport = state.page === "audit",
       columns = auditExport
         ? ["timestamp", "actor", "action", "target", "result", "sourceIp"]
         : ["id", "name", "type", "health", "agentId"],
-      rows = auditExport ? state.liveAudit : state.liveResources,
+      rows = auditExport ? state.liveAudit : await everyResource(),
       // A cell a spreadsheet would run as a formula is prefixed to stay text.
       quote = (value) => {
         const text = String(value ?? "");
@@ -5382,6 +5953,10 @@ function bind() {
   // Bound per mark rather than per plot: the layer is click-through so the
   // chart underneath stays readable, and an element the pointer cannot hit
   // is never told the pointer left it.
+  document.querySelectorAll(".net-stack i[data-tip]").forEach((segment) => {
+    segment.onmousemove = (e) => showTip(segment.dataset.tip, e);
+    segment.onmouseleave = hideTip;
+  });
   document.querySelectorAll(".trend-mark[data-tip]").forEach((mark) => {
     mark.onmousemove = (e) => showTip(mark.dataset.tip, e);
     mark.onmouseleave = hideTip;
@@ -5579,6 +6154,23 @@ function bind() {
         render();
       }),
   );
+  document.querySelectorAll("[data-net-group]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        const id = b.dataset.netGroup;
+        state.netGroup = id && state.netGroup !== id ? id : "";
+        state.pager.netNodes = 0;
+        render();
+      }),
+  );
+  document.querySelectorAll("[data-net-node]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        const id = b.dataset.netNode;
+        state.netFocus = id && state.netFocus !== id ? id : "";
+        render();
+      }),
+  );
   document.querySelectorAll("[data-util-tab]").forEach(
     (b) =>
       (b.onclick = () => {
@@ -5638,6 +6230,46 @@ function bind() {
   // choice survives paging, filtering, and the ten-second refresh.
   // Picking an alert keeps it by id, so a choice survives the filter chips,
   // paging, and the refresh that rebuilds the table underneath it.
+  // The pick boxes sit in rows that open the resource; a tick is not a visit.
+  document.querySelectorAll(".pick-col").forEach((cell) => {
+    cell.onclick = (event) => event.stopPropagation();
+  });
+  document.querySelectorAll("[data-resource-pick]").forEach(
+    (box) =>
+      (box.onchange = () => {
+        const id = box.dataset.resourcePick;
+        state.resourcesPicked = box.checked
+          ? [...new Set([...state.resourcesPicked, id])]
+          : state.resourcesPicked.filter((x) => x !== id);
+        render();
+      }),
+  );
+  const pagePick = $("[data-resource-pick-page]");
+  if (pagePick)
+    pagePick.onchange = () => {
+      const ids = state.liveFilteredResources.map((r) => r.id);
+      state.resourcesPicked = pagePick.checked
+        ? [...new Set([...state.resourcesPicked, ...ids])]
+        : state.resourcesPicked.filter((x) => !ids.includes(x));
+      render();
+    };
+  document.querySelectorAll("[data-agent-pick]").forEach(
+    (box) =>
+      (box.onchange = () => {
+        const id = box.dataset.agentPick;
+        state.agentsPicked = box.checked
+          ? [...new Set([...state.agentsPicked, id])]
+          : state.agentsPicked.filter((x) => x !== id);
+        render();
+      }),
+  );
+  const offlinePick = $("[data-agent-pick-offline]");
+  if (offlinePick)
+    offlinePick.onchange = () => {
+      const offline = state.liveAgents.filter((x) => x.status === "offline").map((x) => x.id);
+      state.agentsPicked = offlinePick.checked ? offline : [];
+      render();
+    };
   document.querySelectorAll("[data-alert-pick]").forEach(
     (box) =>
       (box.onchange = () => {
@@ -5805,8 +6437,8 @@ function bind() {
         event.stopPropagation();
         try {
           const id = b.dataset.liveResource;
-          const resource = await api(
-            "/api/v1/resources/" + encodeURIComponent(id),
+          const resource = aliased(
+            await api("/api/v1/resources/" + encodeURIComponent(id)),
           );
           state.resourceMetrics = [];
           navTo(() => {
@@ -6740,7 +7372,7 @@ async function loadResources(query = "", silent = false) {
       parameters.set("lifecycle", state.resourceLifecycle);
     parameters.set("limit", state.resourcePageSize);
     parameters.set("offset", state.resourceOffset);
-    let result = await api("/api/v1/resources?" + parameters.toString());
+    let result = aliasedItems(await api("/api/v1/resources?" + parameters.toString()));
     state.liveFilteredResources = result.items || [];
     state.liveResourceTotal = result.total ?? state.liveFilteredResources.length;
     if (!silent) render();
@@ -6768,8 +7400,8 @@ async function loadLogStream() {
   }
 }
 
-// The heatmap shows one kind at a time. Asking for it keeps the cell cap from
-// being filled by whatever is most numerous, which is processes.
+// The server puts machines ahead of processes under the cell cap, so the
+// heatmap's nodes, VMs and containers are always in the payload.
 function overviewQuery(groupType = state.groupBy) {
   const parameters = new URLSearchParams({
     groupType: groupType || "rack",
@@ -6808,8 +7440,94 @@ async function loadAudit() {
 // Page actions and the periodic refresh both hydrate, so two are regularly in
 // flight; the later one wins.
 let hydrateGeneration = 0;
+// Refreshes in flight, whoever started them. The automatic ones wait for these
+// to finish: a refresh slower than the interval would otherwise start the next
+// beside it, every one running slows the rest, and on a large fleet the
+// console never stops asking.
+let hydrating = 0;
+
+// The open resource page renders from the record fetched when it opened, so a
+// change that alters its health (a maintenance window) re-reads it.
+async function refreshSelectedResource() {
+  const id = state.selectedResource?.id;
+  if (!id) return;
+  try {
+    const resource = aliased(await api(`/api/v1/resources/${encodeURIComponent(id)}`));
+    if (state.selectedResource?.id === id) state.selectedResource = resource;
+  } catch {
+    // The list reload already ran; the page shows what it has.
+  }
+}
 
 async function hydrate() {
+  hydrating++;
+  try {
+    await refresh();
+  } finally {
+    hydrating--;
+  }
+}
+function refreshInBackground() {
+  if (!hydrating) hydrate();
+}
+
+// Every action the console can show, decided in one request.
+async function permissionDecisions() {
+  const checks = permissionChecks();
+  const result = await api("/api/v1/access/evaluate-batch", {
+    method: "POST",
+    body: JSON.stringify({
+      requests: checks.map((key) => {
+        const [resource, action] = key.split(":");
+        return { resource, action, resourcePath: state.scopePath };
+      }),
+    }),
+  });
+  const items = result.items || [];
+  return Object.fromEntries(checks.map((key, i) => [key, items[i]?.allowed === true]));
+}
+
+// Processes are fetched when a page that lists them is drawn, and kept for a
+// minute: there are tens of thousands, and the dashboard needs none of them.
+let processesLoading = null;
+function wantProcesses() {
+  if (processesLoading || Date.now() - state.liveProcessesAt < 60000) return;
+  processesLoading = apiCollection("/api/v1/resources?type=process", 1000)
+    .then((result) => {
+      state.liveProcesses = aliasedItems(result).items;
+      render();
+    })
+    .catch(() => {})
+    .finally(() => {
+      // A failure waits out the same minute rather than retrying every draw.
+      state.liveProcessesAt = Date.now();
+      processesLoading = null;
+    });
+}
+
+// The open agent's report in full, processes included. Fetched again when the
+// summary shows a newer report than the one held.
+let inventoryLoading = "";
+function wantInventory(agentId) {
+  if (inventoryLoading === agentId) return;
+  const observedAt = state.liveInventories.find((x) => x.agentId === agentId)?.observedAt;
+  const detail = state.inventoryDetail;
+  if (detail?.agentId === agentId && detail.observedAt === observedAt) return;
+  inventoryLoading = agentId;
+  api(`/api/v1/agents/${encodeURIComponent(agentId)}/inventory`)
+    .then((report) => {
+      state.inventoryDetail = { agentId, report, observedAt };
+      render();
+    })
+    .catch(() => {
+      state.inventoryDetail = { agentId, report: null, observedAt };
+    })
+    .finally(() => {
+      inventoryLoading = "";
+    });
+}
+
+async function refresh() {
   const generation = ++hydrateGeneration;
   const superseded = () => generation !== hydrateGeneration;
   try {
@@ -6840,13 +7558,19 @@ async function hydrate() {
       terminals,
       audit,
       rollout,
+      users,
+      teams,
+      utilization,
+      decisions,
     ] = await Promise.all([
       api("/api/v1/agents"),
-      api("/api/v1/inventories"),
-      apiCollection("/api/v1/resources"),
+      api("/api/v1/inventories?summary=true"),
+      // The server caps a page at 1000. Every page costs it a pass over the
+      // whole fleet, so fewer, larger pages are the cheaper way to the same rows.
+      apiCollection("/api/v1/resources?excludeTypes=process", 1000),
       api("/api/v1/groups"),
       api("/api/v1/memberships"),
-      api("/api/v1/relations"),
+      api("/api/v1/relations?excludeTypes=process"),
       api("/api/v1/metrics/summary"),
       api(
         `/api/v1/metrics/timeseries?minutes=${state.metricMinutes}&bucketSeconds=${state.metricMinutes >= 360 ? 300 : 60}`,
@@ -6869,12 +7593,17 @@ async function hydrate() {
       api("/api/v1/terminal-sessions"),
       api(`/api/v1/audit-events?limit=${state.auditPageSize}&offset=${state.auditOffset}`),
       api("/api/v1/agents/rollout"),
+      // Users and teams need their read permission; others see none.
+      api("/api/v1/users").catch(() => ({})),
+      api("/api/v1/teams").catch(() => ({})),
+      api("/api/v1/utilization").catch(() => null),
+      permissionDecisions().catch(() => state.permissions),
     ]);
     if (superseded()) return;
     state.liveAgents = agents.items || [];
     state.liveRollout = rollout || null;
     state.liveInventories = inventories.items || [];
-    state.liveResources = resources.items || [];
+    state.liveResources = aliasedItems(resources).items;
     // Re-apply the active filter and page so auto-refresh preserves them.
     await loadResources(state.query, true);
     state.liveGroups = serverGroups.items || [];
@@ -6888,11 +7617,9 @@ async function hydrate() {
     state.liveRoles = roles.items || [];
     state.liveScopes = scopes.items || [];
     state.liveBindings = bindings.items || [];
-    // Users and teams need their read permission; others see none.
-    state.liveUsers = await api("/api/v1/users")
-      .then((r) => r.items || [])
-      .catch(() => []);
-    state.liveTeams = await api("/api/v1/teams")
+    state.liveUsers = users.items || [];
+    state.liveTeams = teams.items || [];
+    state.liveBatches = await api("/api/v1/operation-batches")
       .then((r) => r.items || [])
       .catch(() => []);
     if (superseded()) return;
@@ -6910,26 +7637,8 @@ async function hydrate() {
     state.liveAudit = audit.items || [];
     state.auditOffset = audit.offset ?? state.auditOffset;
     state.auditTotal = audit.total ?? state.liveAudit.length;
-    state.liveUtilization = await api("/api/v1/utilization").catch(() => null);
-    if (superseded()) return;
-    let checks = permissionChecks();
-    let decisions = await Promise.all(
-      checks.map((key) => {
-        let [resource, action] = key.split(":");
-        return api("/api/v1/access/evaluate", {
-          method: "POST",
-          body: JSON.stringify({
-            subjectId: state.subject,
-            resource,
-            action,
-            resourcePath: state.scopePath,
-          }),
-        });
-      }),
-    );
-    state.permissions = Object.fromEntries(
-      checks.map((key, i) => [key, decisions[i].allowed]),
-    );
+    state.liveUtilization = utilization;
+    state.permissions = decisions;
   } catch {
     // Reachability is settled by api() per call; a refused panel is not an outage.
   }
@@ -6966,14 +7675,14 @@ setInterval(() => {
   if (document.hidden || document.querySelector(".modal")) return;
   let active = document.activeElement;
   if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return;
-  hydrate();
+  refreshInBackground();
 }, 10000);
 
 // A tab returning to the front refreshes rather than waiting out the interval.
 document.addEventListener("visibilitychange", () => {
   if (document.hidden || !state.auth?.authenticated) return;
   if (document.querySelector(".modal")) return;
-  hydrate();
+  refreshInBackground();
 });
 
 async function boot() {

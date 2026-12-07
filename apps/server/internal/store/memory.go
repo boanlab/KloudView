@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ type Memory struct {
 	incidents              map[string]domain.Incident
 	incidentEvents         map[string][]domain.IncidentEvent
 	operations             map[string]domain.Operation
+	batches                map[string]domain.OperationBatch
 	alertRules             map[string]domain.AlertRule
 	alertSilences          map[string]domain.AlertSilence
 	alertInhibitions       map[string]domain.AlertInhibition
@@ -57,7 +59,7 @@ type Memory struct {
 }
 
 func NewMemory() *Memory {
-	return &Memory{reports: newReportStore(), agents: map[string]domain.Agent{}, resources: map[string]domain.Resource{}, groups: map[string]domain.Group{}, relations: map[string]domain.Relation{}, members: map[string]domain.GroupMembership{}, metrics: map[string][]domain.MetricSample{}, alerts: map[string]domain.Alert{}, incidents: map[string]domain.Incident{}, incidentEvents: map[string][]domain.IncidentEvent{}, operations: map[string]domain.Operation{}, alertRules: map[string]domain.AlertRule{}, alertSilences: map[string]domain.AlertSilence{}, alertInhibitions: map[string]domain.AlertInhibition{}, notificationChannels: map[string]domain.NotificationChannel{}, notificationRoutes: map[string]domain.NotificationRoute{}, notificationDeliveries: map[string]domain.NotificationDelivery{}, runbooks: map[string]domain.Runbook{}, executions: map[string]domain.RunbookExecution{}, terminals: map[string]domain.TerminalSession{}, terminalCommands: map[string]domain.TerminalCommand{}, terminalRecordings: map[string]domain.TerminalRecording{}, enrollmentTokens: map[string]domain.EnrollmentToken{}, inventories: map[string]domain.AgentInventory{}, users: map[string]domain.User{}, teams: map[string]domain.Team{}, logLines: map[string][]domain.LogLine{}, logCounters: map[string][]domain.LogCounters{}, dirtyResources: map[string]bool{}, deletedResources: map[string]bool{}, dirtyInventories: map[string]bool{}}
+	return &Memory{reports: newReportStore(), agents: map[string]domain.Agent{}, resources: map[string]domain.Resource{}, groups: map[string]domain.Group{}, relations: map[string]domain.Relation{}, members: map[string]domain.GroupMembership{}, metrics: map[string][]domain.MetricSample{}, alerts: map[string]domain.Alert{}, incidents: map[string]domain.Incident{}, incidentEvents: map[string][]domain.IncidentEvent{}, operations: map[string]domain.Operation{}, batches: map[string]domain.OperationBatch{}, alertRules: map[string]domain.AlertRule{}, alertSilences: map[string]domain.AlertSilence{}, alertInhibitions: map[string]domain.AlertInhibition{}, notificationChannels: map[string]domain.NotificationChannel{}, notificationRoutes: map[string]domain.NotificationRoute{}, notificationDeliveries: map[string]domain.NotificationDelivery{}, runbooks: map[string]domain.Runbook{}, executions: map[string]domain.RunbookExecution{}, terminals: map[string]domain.TerminalSession{}, terminalCommands: map[string]domain.TerminalCommand{}, terminalRecordings: map[string]domain.TerminalRecording{}, enrollmentTokens: map[string]domain.EnrollmentToken{}, inventories: map[string]domain.AgentInventory{}, users: map[string]domain.User{}, teams: map[string]domain.Team{}, logLines: map[string][]domain.LogLine{}, logCounters: map[string][]domain.LogCounters{}, dirtyResources: map[string]bool{}, deletedResources: map[string]bool{}, dirtyInventories: map[string]bool{}}
 }
 
 func (s *Memory) UpsertAgent(agent domain.Agent) domain.Agent {
@@ -123,7 +125,7 @@ func (s *Memory) DeleteAgent(id string) error {
 		}
 	}
 	for operationID, operation := range s.operations {
-		if !contains(operation.TargetIDs, agent.NodeID) || operation.Status == "succeeded" || operation.Status == "failed" {
+		if !contains(operation.TargetIDs, agent.NodeID) || operation.Status == "succeeded" || operation.Status == "failed" || operation.Status == "canceled" {
 			continue
 		}
 		operation.Status = "failed"
@@ -325,6 +327,9 @@ func (s *Memory) ListLiveResources() []domain.Resource {
 	return live
 }
 
+// ListResources shares each resource's maps with the store, since copying them
+// for every resource on every listing is the cost of the fleet's size. Read
+// them; to change one, take it from Resource, which returns maps of its own.
 func (s *Memory) ListResources() []domain.Resource {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -332,21 +337,25 @@ func (s *Memory) ListResources() []domain.Resource {
 	for _, item := range s.resources {
 		items = append(items, item)
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if ri, rj := resourceTypeRank(items[i].Type), resourceTypeRank(items[j].Type); ri != rj {
-			return ri < rj
-		}
-		if items[i].Name == items[j].Name {
-			return items[i].ID < items[j].ID
-		}
-		return items[i].Name < items[j].Name
-	})
+	sort.Slice(items, func(i, j int) bool { return ResourceBefore(items[i], items[j]) })
 	return items
 }
 
-// resourceTypeRank orders resources from most to least operationally significant
+// ResourceBefore is the order ListResources returns: by type rank, then name,
+// then ID. A cursor into that listing has to compare by the same three.
+func ResourceBefore(a, b domain.Resource) bool {
+	if ra, rb := ResourceTypeRank(a.Type), ResourceTypeRank(b.Type); ra != rb {
+		return ra < rb
+	}
+	if a.Name == b.Name {
+		return a.ID < b.ID
+	}
+	return a.Name < b.Name
+}
+
+// ResourceTypeRank orders resources from most to least operationally significant
 // so hosts and hypervisors surface ahead of the many discovered processes.
-func resourceTypeRank(t domain.ResourceType) int {
+func ResourceTypeRank(t domain.ResourceType) int {
 	switch t {
 	case domain.ResourceNode:
 		return 0
@@ -370,10 +379,15 @@ func (s *Memory) HasResource(id string) bool {
 	return ok
 }
 
+// Resource returns a copy the caller may change and write back: its maps are
+// its own. The stored maps are read without the lock by every listing, so a
+// change made to them in place is a concurrent map write.
 func (s *Memory) Resource(id string) (domain.Resource, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	resource, ok := s.resources[id]
+	resource.Attributes = maps.Clone(resource.Attributes)
+	resource.Tags = maps.Clone(resource.Tags)
 	return resource, ok
 }
 
@@ -879,6 +893,29 @@ func (s *Memory) Metrics(resourceID string) []domain.MetricSample {
 	return append([]domain.MetricSample(nil), s.metrics[resourceID]...)
 }
 
+// LatestMetric is one resource's newest sample.
+func (s *Memory) LatestMetric(resourceID string) (domain.MetricSample, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	samples := s.metrics[resourceID]
+	if len(samples) == 0 {
+		return domain.MetricSample{}, false
+	}
+	return samples[len(samples)-1], true
+}
+
+// carriesFleetTraffic reports whether a resource's network counts toward the
+// fleet's total. A guest's traffic leaves through its host's NIC and is
+// already in the host's number; adding the guest again would count it twice.
+// The caller holds s.mu.
+func (s *Memory) carriesFleetTraffic(resourceID string) bool {
+	resource, ok := s.resources[resourceID]
+	if !ok {
+		return true
+	}
+	return resource.Type == domain.ResourceNode || resource.Type == domain.ResourceHypervisor
+}
+
 func (s *Memory) LatestMetrics() map[string]domain.MetricSample {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -966,8 +1003,9 @@ func (s *Memory) AggregatedMetricsFor(since time.Time, bucket time.Duration, all
 	}
 	points := map[int64]*domain.MetricPoint{}
 	// Network is a counter, so its rate is derived per resource from consecutive
-	// samples, averaged within a bucket, then summed across resources to give the
-	// fleet-total throughput (consistent with the live network KPI).
+	// samples, averaged within a bucket, then summed across hosts to give the
+	// fleet-total throughput (consistent with the live network KPI). Guests are
+	// left out: their traffic is already in their host's.
 	type netAcc struct {
 		rx, tx float64
 		n      int
@@ -977,6 +1015,7 @@ func (s *Memory) AggregatedMetricsFor(since time.Time, bucket time.Duration, all
 		if allowed != nil && !allowed[resourceID] {
 			continue
 		}
+		fleetTraffic := s.carriesFleetTraffic(resourceID)
 		var previous *domain.MetricSample
 		for i := range samples {
 			sample := samples[i]
@@ -991,7 +1030,7 @@ func (s *Memory) AggregatedMetricsFor(since time.Time, bucket time.Duration, all
 				point.CPU += sample.CPU
 				point.Memory += sample.Memory
 				point.Disk += sample.Disk
-				if previous != nil {
+				if previous != nil && fleetTraffic {
 					seconds := sample.Timestamp.Sub(previous.Timestamp).Seconds()
 					if seconds > 0 && sample.NetworkRx >= previous.NetworkRx && sample.NetworkTx >= previous.NetworkTx {
 						if bucketNet[key] == nil {
@@ -1066,11 +1105,16 @@ func (s *Memory) MetricSummaryFor(resourceID string, allowed map[string]bool) do
 		if sample.Disk > summary.DiskMax {
 			summary.DiskMax = sample.Disk
 		}
-		summary.NetworkRx += sample.NetworkRx
-		summary.NetworkTx += sample.NetworkTx
 		if sample.Timestamp.After(summary.ObservedAt) {
 			summary.ObservedAt = sample.Timestamp
 		}
+		// One resource asked for by id is its own traffic; the fleet is its
+		// hosts', since a guest's bytes are in its host's already.
+		if resourceID == "" && !s.carriesFleetTraffic(id) {
+			continue
+		}
+		summary.NetworkRx += sample.NetworkRx
+		summary.NetworkTx += sample.NetworkTx
 		if len(samples) > 1 {
 			previous := samples[len(samples)-2]
 			seconds := sample.Timestamp.Sub(previous.Timestamp).Seconds()
