@@ -224,3 +224,97 @@ export function incidentTitleFor(alerts) {
   }
   return `${alerts.length} alerts across ${resources.length} resources`;
 }
+
+// Runs one request per id, a few at a time, and reports which ids are gone and
+// which are not. A 404 counts as gone: the record the operator wanted removed
+// is not there. Any other refusal leaves the id in `failed` with its reason,
+// so one record outside the caller's scope does not stop the rest.
+export async function settleEach(ids, run, limit = 6) {
+  const done = [],
+    failed = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      try {
+        await run(id);
+        done.push(id);
+      } catch (error) {
+        if (error?.status === 404) done.push(id);
+        else failed.push({ id, error });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, ids.length) }, worker));
+  return { done, failed };
+}
+
+// Splits ids into requests the server accepts in one go.
+export function chunked(ids, size) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+  return out;
+}
+
+// What a bulk change did, in one line for a toast: the count that went
+// through, and for the rest the first reason, which is usually all of them.
+export function bulkOutcome(updated, failed) {
+  if (!failed.length) return `${updated} updated`;
+  const reason = failed[0].error?.message || failed[0].error || "refused";
+  return `${updated} updated, ${failed.length} failed: ${reason}`;
+}
+
+// The silences that put a resource into maintenance by name and are in force
+// now: the ones "End maintenance" closes. A scope- or tag-wide window also
+// quiets the host, but ending it would end it for every other host it covers.
+export function maintenanceWindows(silences, resourceId, now = Date.now()) {
+  return (silences || []).filter(
+    (silence) =>
+      (silence.resourceIds || []).includes(resourceId) &&
+      Date.parse(silence.startsAt) <= now &&
+      now < Date.parse(silence.endsAt),
+  );
+}
+
+// The window a maintenance or quick silence opens: from now for `hours`.
+export function windowFrom(now, hours) {
+  return {
+    startsAt: new Date(now).toISOString(),
+    endsAt: new Date(now + hours * 3600 * 1000).toISOString(),
+  };
+}
+
+// Who moves a host's traffic, as bar segments: the host itself, its busiest
+// guests by name, and the rest folded into one, so a host with two hundred
+// containers still reads as a handful of parts. Values are rx + tx in bytes/s.
+export function networkShares(node, guests, limit = 4) {
+  const total = (flow) => Number(flow?.rx || 0) + Number(flow?.tx || 0);
+  const sorted = [...(guests || [])].sort((a, b) => total(b) - total(a));
+  const shares = [];
+  if (total(node?.hostOwn) > 0)
+    shares.push({ label: "Host itself", value: total(node.hostOwn), kind: "host" });
+  sorted.slice(0, limit).forEach((guest, index) => {
+    if (total(guest) > 0)
+      shares.push({ label: guest.name, value: total(guest), kind: `guest-${index}` });
+  });
+  const rest = sorted.slice(limit).reduce((sum, guest) => sum + total(guest), 0);
+  if (rest > 0) shares.push({ label: `${sorted.length - limit} more`, value: rest, kind: "rest" });
+  return shares;
+}
+
+// Each uplink's current rate, from the named readings the agent sends with a
+// node's sample: net_rx_<nic> and net_tx_<nic>, in bytes per second. Busiest
+// first, so the saturated link is the one at the top.
+export function uplinkRates(values) {
+  const byNic = new Map();
+  for (const [name, value] of Object.entries(values || {})) {
+    const match = /^net_(rx|tx)_(.+)$/.exec(name);
+    if (!match) continue;
+    const entry = byNic.get(match[2]) || { name: match[2], rx: 0, tx: 0 };
+    entry[match[1]] = Number(value) || 0;
+    byNic.set(match[2], entry);
+  }
+  return [...byNic.values()].sort(
+    (a, b) => b.rx + b.tx - (a.rx + a.tx) || a.name.localeCompare(b.name),
+  );
+}
